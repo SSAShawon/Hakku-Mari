@@ -1,0 +1,6 @@
+{
+  "name": "DAY OF HAKKU MARI",
+  "description": "A calm botanical personal life universe combining a digital garden, life planner, wellness tracker, journal, analytics, and interactive 3D forest.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
