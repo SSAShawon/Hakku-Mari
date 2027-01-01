@@ -1,8 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Archive,
+  Backpack,
   Check,
+  Clock,
+  Coins,
   Edit3,
+  Flower2,
   Minus,
   Move,
   Package,
@@ -10,6 +14,7 @@ import {
   Play,
   Plus,
   RotateCcw,
+  ScrollText,
   Sparkles,
   Trash2,
   X,
@@ -89,6 +94,7 @@ export function GardenPage() {
     state,
     todayKey,
     levelInfo,
+    setRoute,
     setHabitProgress,
     toggleHabitComplete,
     toggleHabitRestDay,
@@ -99,6 +105,7 @@ export function GardenPage() {
     syncGardenRewardsAndProgression,
     plantGardenSeed,
     collectGardenCrop,
+    collectAllGardenCrops,
     uprootGardenCrop,
     placeGardenObject,
     moveGardenObject,
@@ -131,6 +138,26 @@ export function GardenPage() {
     () => evaluateGardenQuests(state.garden, todayKey).filter((q) => q.completed && !q.claimed).length,
     [state.garden, todayKey]
   );
+  const readyCrops = useMemo(
+    () =>
+      state.garden.plantedCrops.filter(
+        (c) => !c.collectedAtIso && getPlantGrowthInfo(c).isMature
+      ),
+    [state.garden.plantedCrops]
+  );
+  const nextBloom = useMemo(() => {
+    const growing = state.garden.plantedCrops
+      .filter((c) => !c.collectedAtIso)
+      .map((c) => ({ crop: c, growth: getPlantGrowthInfo(c) }))
+      .filter((x) => !x.growth.isMature)
+      .sort((a, b) => a.growth.remainingMs - b.growth.remainingMs);
+    return growing[0] ?? null;
+  }, [state.garden.plantedCrops]);
+  const handleCollectAll = () => {
+    if (collectAllGardenCrops()) {
+      setSelectedEntity(null);
+    }
+  };
   const activeSeason =
     state.garden.seasonOverride === 'auto' ? state.settings.season : state.garden.seasonOverride;
   const activePeriod = getDreamscapePeriod(resolveCurrentDreamscapeDate());
@@ -293,6 +320,7 @@ export function GardenPage() {
         season={activeSeason}
         earnedToday={earnedToday}
         dailyCap={DAILY_GARDEN_COIN_CAP}
+        period={activePeriod}
       />
 
       <GardenDock
@@ -307,10 +335,94 @@ export function GardenPage() {
         }}
         inventoryCount={inventoryTotal}
         claimableQuests={claimableQuestsCount}
+        readyCrops={readyCrops.length}
       />
 
       {gardenView === 'world' && (
         <div className="space-y-4">
+          {/* Smart next-step tip: surfaces the most rewarding thing to do right now */}
+          {readyCrops.length > 0 ? (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-celestial-mint-deep/35 bg-celestial-mint/15 px-4 py-3 dark:border-[#A8C7B7]/35 dark:bg-[#223438]/60">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Flower2 className="w-4.5 h-4.5 text-celestial-mint-deep dark:text-[#A8C7B7] shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-sm font-medium text-midnight dark:text-[#F0EDF6]">
+                    {readyCrops.length} crop{readyCrops.length === 1 ? ' is' : 's are'} blooming and ready
+                  </p>
+                  <p className="font-mono text-[10.5px] text-mist-muted dark:text-[#9893B0] tabular-nums mt-0.5">
+                    {readyCrops.map((c) => GARDEN_CATALOG_MAP.get(c.itemId)?.name ?? c.itemId).slice(0, 3).join(' · ')}
+                    {readyCrops.length > 3 ? ` · +${readyCrops.length - 3} more` : ''}
+                    {nextBloom ? ` · Next bloom in ${formatRemainingGrowth(nextBloom.growth.remainingMs)}` : ''}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleCollectAll}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-midnight text-cloud-surface text-xs font-medium hover:bg-plum dark:bg-[#9DBCD0] dark:text-[#141326] cursor-pointer shrink-0"
+              >
+                <Flower2 className="w-3.5 h-3.5" />
+                Collect all ({readyCrops.length})
+              </button>
+            </div>
+          ) : claimableQuestsCount > 0 ? (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-dream-lavender-deep/35 bg-dream-lavender/12 px-4 py-3 dark:border-[#9DBCD0]/35 dark:bg-[#2A2847]/60">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <ScrollText className="w-4.5 h-4.5 text-dream-lavender-deep dark:text-[#9DBCD0] shrink-0 mt-0.5" />
+                <p className="text-sm font-medium text-midnight dark:text-[#F0EDF6]">
+                  {claimableQuestsCount} quest reward{claimableQuestsCount === 1 ? '' : 's'} waiting to be claimed
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setGardenView('quests')}
+                className="inline-flex items-center px-3.5 py-2 rounded-lg bg-midnight text-cloud-surface text-xs font-medium hover:bg-plum dark:bg-[#9DBCD0] dark:text-[#141326] cursor-pointer shrink-0"
+              >
+                Open Quests
+              </button>
+            </div>
+          ) : inventoryTotal > 0 ? (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-midnight/14 bg-cloud-surface px-4 py-3 dark:border-[#F0EDF6]/14 dark:bg-[#1F1E37]/80">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Backpack className="w-4.5 h-4.5 text-dream-lavender-deep dark:text-[#9DBCD0] shrink-0 mt-0.5" />
+                <p className="text-sm font-medium text-midnight dark:text-[#F0EDF6]">
+                  You have {inventoryTotal} item{inventoryTotal === 1 ? '' : 's'} in your bag — place {inventoryTotal === 1 ? 'it' : 'them'} in the garden
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setGardenView('inventory')}
+                className="inline-flex items-center px-3.5 py-2 rounded-lg border border-midnight/16 text-xs font-medium text-midnight hover:bg-cloud dark:border-[#F0EDF6]/18 dark:text-[#F0EDF6] cursor-pointer shrink-0"
+              >
+                Open Inventory
+              </button>
+            </div>
+          ) : earnedToday < DAILY_GARDEN_COIN_CAP ? (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[#C9A86A]/40 bg-[#F5ECD4]/60 px-4 py-3 dark:border-[#9DBCD0]/30 dark:bg-[#2E2940]/70">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Coins className="w-4.5 h-4.5 text-[#9E7B3B] dark:text-[#F5E6BE] shrink-0 mt-0.5" />
+                <p className="text-sm font-medium text-midnight dark:text-[#F0EDF6]">
+                  Earn Garden Coins today — {earnedToday}/{DAILY_GARDEN_COIN_CAP} earned
+                  {nextBloom ? <span className="font-mono text-[10.5px] font-normal text-mist-muted dark:text-[#9893B0] tabular-nums"> · Next bloom in {formatRemainingGrowth(nextBloom.growth.remainingMs)}</span> : null}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRoute('planner')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-midnight text-cloud-surface text-xs font-medium hover:bg-plum dark:bg-[#9DBCD0] dark:text-[#141326] cursor-pointer shrink-0"
+              >
+                <Clock className="w-3.5 h-3.5" />
+                Open My Planner
+              </button>
+            </div>
+          ) : nextBloom ? (
+            <div className="flex items-center gap-2.5 rounded-xl border border-midnight/14 bg-cloud-surface px-4 py-3 dark:border-[#F0EDF6]/14 dark:bg-[#1F1E37]/80">
+              <Clock className="w-4.5 h-4.5 text-dream-lavender-deep dark:text-[#9DBCD0] shrink-0" />
+              <p className="text-sm font-medium text-midnight dark:text-[#F0EDF6] tabular-nums">
+                Next bloom: {GARDEN_CATALOG_MAP.get(nextBloom.crop.itemId)?.name ?? nextBloom.crop.itemId} in {formatRemainingGrowth(nextBloom.growth.remainingMs)}
+              </p>
+            </div>
+          ) : null}
           {(placementItemId || movingObject) && (
             <div className="flex items-center justify-between gap-3 rounded-xl border border-celestial-mint-deep/35 bg-celestial-mint/15 px-4 py-2.5 text-xs text-midnight dark:border-[#A8C7B7]/35 dark:bg-[#223438]/60 dark:text-[#F0EDF6]">
               <span>

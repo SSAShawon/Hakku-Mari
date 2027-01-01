@@ -291,6 +291,7 @@ export interface WorkspaceCommandPayloadMap {
   'garden/refund': { itemId: string; quantity?: number };
   'garden/plant': { itemId: string; originX: number; originY: number };
   'garden/collect': { cropId: string };
+  'garden/collect-all': Record<string, never>;
   'garden/uproot': { cropId: string };
   'garden/place': { itemId: string; originX: number; originY: number };
   'garden/move': { objectId: string; originX: number; originY: number };
@@ -377,6 +378,7 @@ export const WORKSPACE_COMMAND_TYPES: readonly WorkspaceCommandType[] = [
   'garden/refund',
   'garden/plant',
   'garden/collect',
+  'garden/collect-all',
   'garden/uproot',
   'garden/place',
   'garden/move',
@@ -2728,6 +2730,37 @@ export function applyWorkspaceCommand(
         changed: true,
         result: { ok: true },
         toasts: [{ message: 'Collected gently — the bloom remains in your garden.', tone: 'sage' }],
+      };
+      break;
+    }
+
+    case 'garden/collect-all': {
+      const readyCrops = original.garden.plantedCrops.filter(
+        (c) => !c.collectedAtIso && getPlantGrowthInfo(c, ctx.nowMs).isMature
+      );
+      if (readyCrops.length === 0) {
+        handler = {
+          state: original,
+          changed: false,
+          result: { ok: false, collected: 0 },
+          toasts: [{ message: 'No mature crops are ready to collect yet.', tone: 'honey' }],
+        };
+        break;
+      }
+      const readyIds = new Set(readyCrops.map((c) => c.id));
+      handler = {
+        state: {
+          ...original,
+          garden: {
+            ...original.garden,
+            plantedCrops: original.garden.plantedCrops.map((c) =>
+              readyIds.has(c.id) ? { ...c, collectedAtIso: ctx.nowIso } : c
+            ),
+          },
+        },
+        changed: true,
+        result: { ok: true, collected: readyCrops.length },
+        toasts: [{ message: `Collected ${readyCrops.length} crop${readyCrops.length === 1 ? '' : 's'} gently — the blooms remain in your garden.`, tone: 'sage' }],
       };
       break;
     }

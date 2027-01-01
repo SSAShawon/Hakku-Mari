@@ -182,6 +182,7 @@ interface UniverseContextValue {
   refundGardenItem: (itemId: string, quantity?: number) => boolean;
   plantGardenSeed: (itemId: string, originX: number, originY: number) => boolean;
   collectGardenCrop: (cropId: string) => boolean;
+  collectAllGardenCrops: () => boolean;
   uprootGardenCrop: (cropId: string) => void;
   placeGardenObject: (itemId: string, originX: number, originY: number) => boolean;
   moveGardenObject: (objectId: string, originX: number, originY: number) => boolean;
@@ -1523,6 +1524,14 @@ export function UniverseProvider({
     [executeCommand]
   );
 
+  const collectAllGardenCrops = useCallback((): boolean => {
+    const outcome = executeCommand<{ ok?: boolean }>({
+      type: 'garden/collect-all',
+      payload: {},
+    });
+    return Boolean(outcome.result?.ok);
+  }, [executeCommand]);
+
   const uprootGardenCrop = useCallback(
     (cropId: string) => {
       void executeCommand({ type: 'garden/uproot', payload: { cropId } });
@@ -1680,6 +1689,7 @@ export function UniverseProvider({
     refundGardenItem,
     plantGardenSeed,
     collectGardenCrop,
+    collectAllGardenCrops,
     uprootGardenCrop,
     placeGardenObject,
     moveGardenObject,

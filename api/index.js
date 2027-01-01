@@ -2900,7 +2900,7 @@ function sanitizeFocusSessions(raw) {
       date: item.date,
       startedAt: typeof item.startedAt === "string" ? item.startedAt : (/* @__PURE__ */ new Date()).toISOString(),
       endedAt: typeof item.endedAt === "string" ? item.endedAt : (/* @__PURE__ */ new Date()).toISOString(),
-      mode: item.mode === "stopwatch" ? "stopwatch" : "pomodoro",
+      mode: item.mode === "stopwatch" ? "stopwatch" : item.mode === "target" ? "target" : "pomodoro",
       category: typeof item.category === "string" && item.category.trim() ? item.category.trim() : "Deep Work",
       label: typeof item.label === "string" && item.label.trim() ? item.label.trim() : "Focus session",
       focusedSeconds,
@@ -3054,12 +3054,18 @@ function sanitizeJournalEntries(raw) {
 function sanitizeActiveTimer(raw) {
   if (!isObject(raw)) return null;
   if (typeof raw.id !== "string" || !raw.id) return null;
+  const mode = raw.mode === "stopwatch" ? "stopwatch" : raw.mode === "target" ? "target" : "pomodoro";
   return {
     id: raw.id,
-    mode: raw.mode === "stopwatch" ? "stopwatch" : "pomodoro",
+    mode,
     phase: raw.phase === "break" ? "break" : "focus",
     status: raw.status === "running" || raw.status === "paused" ? raw.status : "idle",
-    focusDurationMinutes: Math.max(1, Math.min(180, safeFinite(raw.focusDurationMinutes, 25))),
+    // Target countdowns can span a full day's remaining target (>180m);
+    // Pomodoro presets stay capped at 180m as before.
+    focusDurationMinutes: Math.max(
+      1,
+      Math.min(mode === "target" ? 1440 : 180, safeFinite(raw.focusDurationMinutes, 25))
+    ),
     breakDurationMinutes: Math.max(1, Math.min(60, safeFinite(raw.breakDurationMinutes, 5))),
     category: typeof raw.category === "string" && raw.category.trim() ? raw.category : "Deep Work",
     label: typeof raw.label === "string" ? raw.label : "",
@@ -3878,6 +3884,7 @@ var WORKSPACE_COMMAND_TYPES = [
   "garden/refund",
   "garden/plant",
   "garden/collect",
+  "garden/collect-all",
   "garden/uproot",
   "garden/place",
   "garden/move",
@@ -4433,12 +4440,21 @@ function applyWorkspaceCommand(original, command, ctx) {
       const nextTasks = session.linkedTaskId ? original.tasks.map(
         (t) => t.id === session.linkedTaskId ? { ...t, actualMinutes: (t.actualMinutes ?? 0) + addedMinutes } : t
       ) : original.tasks;
+      const nextTimer = prevTimer.mode === "target" ? createIdleTimer({
+        id: `tm-${ctx.requestId}`,
+        mode: "target",
+        focusDurationMinutes: prevTimer.focusDurationMinutes,
+        breakDurationMinutes: prevTimer.breakDurationMinutes,
+        category: prevTimer.category,
+        activityId: prevTimer.activityId,
+        linkedTaskId: prevTimer.linkedTaskId
+      }) : null;
       let next = {
         ...original,
         tasks: nextTasks,
         focusSessions: [session, ...original.focusSessions],
         focusSessionsCompleted: original.focusSessionsCompleted + 1,
-        activeTimer: null
+        activeTimer: nextTimer
       };
       next = addForestReward(
         next,
@@ -4453,7 +4469,12 @@ function applyWorkspaceCommand(original, command, ctx) {
         state: next,
         changed: true,
         result: { session },
-        toasts: [{ message: `Focus session saved (${mins} min).`, tone: "sage" }]
+        toasts: [
+          {
+            message: prevTimer.mode === "target" ? `Target complete! Focus session saved (${mins} min, +${xpAward} XP).` : `Focus session saved (${mins} min).`,
+            tone: "sage"
+          }
+        ]
       };
       break;
     }
@@ -5990,6 +6011,36 @@ function applyWorkspaceCommand(original, command, ctx) {
         changed: true,
         result: { ok: true },
         toasts: [{ message: "Collected gently \u2014 the bloom remains in your garden.", tone: "sage" }]
+      };
+      break;
+    }
+    case "garden/collect-all": {
+      const readyCrops = original.garden.plantedCrops.filter(
+        (c) => !c.collectedAtIso && getPlantGrowthInfo(c, ctx.nowMs).isMature
+      );
+      if (readyCrops.length === 0) {
+        handler2 = {
+          state: original,
+          changed: false,
+          result: { ok: false, collected: 0 },
+          toasts: [{ message: "No mature crops are ready to collect yet.", tone: "honey" }]
+        };
+        break;
+      }
+      const readyIds = new Set(readyCrops.map((c) => c.id));
+      handler2 = {
+        state: {
+          ...original,
+          garden: {
+            ...original.garden,
+            plantedCrops: original.garden.plantedCrops.map(
+              (c) => readyIds.has(c.id) ? { ...c, collectedAtIso: ctx.nowIso } : c
+            )
+          }
+        },
+        changed: true,
+        result: { ok: true, collected: readyCrops.length },
+        toasts: [{ message: `Collected ${readyCrops.length} crop${readyCrops.length === 1 ? "" : "s"} gently \u2014 the blooms remain in your garden.`, tone: "sage" }]
       };
       break;
     }
