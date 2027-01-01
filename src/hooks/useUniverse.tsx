@@ -14,14 +14,11 @@ import type {
   JobApplication,
   JournalDraft,
   JournalEntry,
-  ManualActivityLog,
   MemoryItem,
   PeaceSession,
   PersistenceStatus,
-  PlantedCrop,
   PlacedObject,
   PrayerName,
-  RewardEntry,
   RouteId,
   SleepEntry,
   TaskItem,
@@ -31,31 +28,30 @@ import type {
   VisionItem,
   WorkoutEntry,
 } from '../types/universe';
-import { createInitialUniverseState } from '../mockData/initialState';
 import { WORKSPACE_STORAGE_KEY, defaultLocalRepository, runWithCrossTabLock } from '../services/repository';
 import { validateImportJson, type ImportValidationResult } from '../services/schema';
-import { PRAYER_LABELS, PRAYER_XP_REWARD, reconcileAchievements } from '../services/metrics';
-import { GARDEN_CATALOG_MAP, GARDEN_REGION_MAP } from '../services/gardenCatalog';
+import { createCleanUniverseState } from '../services/cleanState';
+import { reconcileAllRewards } from '../services/rewardSync';
+import { getLevelInfo, getLocalDateKey } from '../services/calculations';
+import { createIdleTimer } from '../services/timer';
 import {
-  appendGardenTransaction,
-  claimEligibleActivityCoins,
-  evaluateGardenQuests,
-  getGardenLevelInfo,
-  getPlantGrowthInfo,
-  hasCollision,
-  isFootprintUnlocked,
-  purchaseGardenItemPure,
-  reconcileGardenProgression,
-  refundGardenItemPure,
-} from '../services/gardenEngine';
-import { buildFocusSessionFromTimer, createIdleTimer } from '../services/timer';
-import { getLocalDateKey, getLevelInfo, calculateSleepDurationHours } from '../services/calculations';
+  applyWorkspaceCommand,
+  buildRewardSyncToasts,
+  createCommandContext,
+  findFutureDatedRewardClaim,
+  type CommandOutcome,
+  type WorkspaceCommand,
+} from '../services/workspaceCommands';
+import { ApiError, extractConflictSnapshot, type WorkspaceMutationResponse } from '../services/apiClient';
+import type { ApiRepository } from '../services/apiRepository';
 
 export interface ToastMessage {
   id: string;
   message: string;
-  tone?: 'sage' | 'honey' | 'blush';
+  tone?: 'sage' | 'honey' | 'blush' | 'lavender';
 }
+
+export type UniverseStorageMode = 'cloud' | 'local';
 
 interface UniverseContextValue {
   state: UniverseState;
@@ -71,10 +67,12 @@ interface UniverseContextValue {
   persistenceError: string | null;
   migrationAborted: boolean;
   migrationError: string | null;
+  storageMode: UniverseStorageMode;
+  revision: number | null;
 
   // Settings & backup
   updateSettings: (patch: Partial<UserSettings>) => void;
-  resetDemoData: () => void;
+  resetWorkspaceData: () => void;
   importUniverseState: (jsonText: string) => ImportValidationResult;
 
   // XP helper (duplicate-protected via sourceKey)
@@ -208,53 +206,101 @@ function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
-/** Keeps all achievement sourceKeys permanently so duplicate XP can never occur after eviction. */
-function trimRewardHistory(rewards: RewardEntry[], limit = 500): RewardEntry[] {
-  const permanent = rewards.filter((r) => r.sourceKey.startsWith('ach-'));
-  const other = rewards.filter((r) => !r.sourceKey.startsWith('ach-')).slice(0, limit);
-  return [...permanent, ...other];
+function makeRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+type QueueOperation =
+  | { kind: 'command'; requestId: string; command: WorkspaceCommand; epoch: number }
+  | { kind: 'reconcile'; requestId: string; announceBlockedCap: boolean; epoch: number }
+  | { kind: 'reset'; requestId: string; epoch: number }
+  | { kind: 'import'; requestId: string; jsonText: string; epoch: number };
+
+export interface UniverseProviderProps {
+  children: React.ReactNode;
+  /** Server-authoritative workspace state loaded by WorkspaceGate (cloud mode). */
+  initialState?: UniverseState;
+  initialTodayKey?: string;
+  initialRevision?: number;
+  initialUpdatedAt?: string | null;
+  repository?: ApiRepository | null;
+  onSessionExpired?: () => void;
 }
 
 const UniverseContext = createContext<UniverseContextValue | null>(null);
 
-export function UniverseProvider({ children }: { children: React.ReactNode }) {
+export function UniverseProvider({
+  children,
+  initialState,
+  initialTodayKey,
+  initialRevision,
+  initialUpdatedAt,
+  repository,
+  onSessionExpired,
+}: UniverseProviderProps) {
+  const cloudMode = Boolean(repository && initialState);
+  const storageMode: UniverseStorageMode = cloudMode ? 'cloud' : 'local';
+
   const [state, setState] = useState<UniverseState>(() => {
-    const loaded = defaultLocalRepository.load(createInitialUniverseState);
-    return reconcileAchievements(loaded, getLocalDateKey()).state;
+    if (cloudMode && initialState) return initialState;
+    const loaded = defaultLocalRepository.load();
+    return reconcileAllRewards(loaded, getLocalDateKey()).state;
   });
   const stateRef = useRef<UniverseState>(state);
+  const confirmedStateRef = useRef<UniverseState>(cloudMode && initialState ? initialState : state);
+  const confirmedRevisionRef = useRef<number>(cloudMode ? initialRevision ?? 1 : 0);
+  const [revision, setRevision] = useState<number | null>(
+    cloudMode ? initialRevision ?? null : null
+  );
+
   const skipNextPersistRef = useRef(false);
+  const pendingPersistRef = useRef<Promise<unknown>>(Promise.resolve());
+  const lastBlockedCapToastRef = useRef<string>('');
+  const mountedRef = useRef(true);
+
+  const [route, setRouteState] = useState<RouteId>(getInitialRoute);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [persistenceStatus, setPersistenceStatus] = useState<PersistenceStatus>(
+    cloudMode ? 'saved' : 'idle'
+  );
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(
+    cloudMode ? initialUpdatedAt ?? null : () => state.lastUpdated ?? null
+  );
+  const [persistenceError, setPersistenceError] = useState<string | null>(
+    cloudMode ? null : () => defaultLocalRepository.getMigrationError()
+  );
+  const [migrationAborted, setMigrationAborted] = useState<boolean>(
+    cloudMode ? false : () => defaultLocalRepository.isMigrationAborted()
+  );
+  const [migrationError, setMigrationError] = useState<string | null>(
+    cloudMode ? null : () => defaultLocalRepository.getMigrationError()
+  );
+  const [todayKey, setTodayKey] = useState<string>(() =>
+    cloudMode ? initialTodayKey ?? getLocalDateKey() : getLocalDateKey()
+  );
+  const todayKeyRef = useRef(todayKey);
+
+  const queueRef = useRef<QueueOperation[]>([]);
+  const drainingRef = useRef(false);
+  const epochRef = useRef(0);
+
   useEffect(() => {
     stateRef.current = state;
   }, [state]);
-  const [route, setRouteState] = useState<RouteId>(getInitialRoute);
-  const [toasts, setToasts] = useState<ToastMessage[]>([]);
-  const [persistenceStatus, setPersistenceStatus] = useState<PersistenceStatus>('idle');
-  const [lastSavedAt, setLastSavedAt] = useState<string | null>(() => state.lastUpdated ?? null);
-  const [persistenceError, setPersistenceError] = useState<string | null>(
-    () => defaultLocalRepository.getMigrationError()
-  );
-  const [migrationAborted, setMigrationAborted] = useState<boolean>(
-    () => defaultLocalRepository.isMigrationAborted()
-  );
-  const [migrationError, setMigrationError] = useState<string | null>(
-    () => defaultLocalRepository.getMigrationError()
-  );
-  const [todayKey, setTodayKey] = useState<string>(() => getLocalDateKey());
 
-  // Roll over todayKey cleanly if the tab stays open past local midnight
   useEffect(() => {
-    const checkDate = () => {
-      const current = getLocalDateKey();
-      setTodayKey((prev) => (prev === current ? prev : current));
-    };
-    const interval = window.setInterval(checkDate, 60_000);
-    window.addEventListener('focus', checkDate);
-    document.addEventListener('visibilitychange', checkDate);
+    todayKeyRef.current = todayKey;
+  }, [todayKey]);
+
+  useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      window.clearInterval(interval);
-      window.removeEventListener('focus', checkDate);
-      document.removeEventListener('visibilitychange', checkDate);
+      mountedRef.current = false;
+      queueRef.current = [];
+      epochRef.current += 1;
     };
   }, []);
 
@@ -272,8 +318,244 @@ export function UniverseProvider({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
-  // Subscribe to truthful persistence status from LocalRepository
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const pushToast = useCallback((message: string, tone: ToastMessage['tone'] = 'sage') => {
+    const id = makeId('toast');
+    setToasts((prev) => [...prev.slice(-2), { id, message, tone }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3200);
+  }, []);
+
+  // -------------------------------------------------------------------------
+  // Cloud workspace command queue (shared reducer + server-authoritative sync)
+  // -------------------------------------------------------------------------
+
+  const adoptServerSnapshot = useCallback(
+    (snapshot: {
+      revision: number;
+      state: UniverseState;
+      todayKey: string;
+      updatedAt?: string | null;
+    }) => {
+      confirmedStateRef.current = snapshot.state;
+      confirmedRevisionRef.current = snapshot.revision;
+      setRevision(snapshot.revision);
+      if (typeof snapshot.todayKey === 'string' && snapshot.todayKey) {
+        todayKeyRef.current = snapshot.todayKey;
+        setTodayKey(snapshot.todayKey);
+      }
+      if (snapshot.updatedAt) {
+        setLastSavedAt(snapshot.updatedAt);
+      }
+    },
+    []
+  );
+
+  const applyServerToasts = useCallback(
+    (
+      response: WorkspaceMutationResponse,
+      op: QueueOperation
+    ) => {
+      let skipBlockedToast = false;
+      if (op.kind === 'reconcile' && op.announceBlockedCap) {
+        const result = response.result as
+          | {
+              blockedByCap?: Array<{ dateKey: string; activityName: string; reward: number }>;
+              coinsAwarded?: number;
+            }
+          | undefined;
+        const first = result?.blockedByCap?.[0];
+        if (first) {
+          const key = `${first.dateKey}|${first.activityName}|${first.reward}`;
+          if (lastBlockedCapToastRef.current === key) skipBlockedToast = true;
+          else lastBlockedCapToastRef.current = key;
+        } else if ((result?.coinsAwarded ?? 0) > 0) {
+          lastBlockedCapToastRef.current = '';
+        }
+      }
+      for (const toast of response.toasts ?? []) {
+        if (skipBlockedToast && toast.message.startsWith('Daily cap reached')) continue;
+        pushToast(toast.message, toast.tone);
+      }
+      if (op.kind === 'import') {
+        pushToast('Backup restored successfully.', 'sage');
+      }
+    },
+    [pushToast]
+  );
+
+  const drainQueue = useCallback(async () => {
+    if (!repository || !cloudMode) return;
+    if (drainingRef.current) return;
+    drainingRef.current = true;
+    try {
+      while (queueRef.current.length > 0) {
+        const op = queueRef.current[0];
+        const epoch = epochRef.current;
+        if (!mountedRef.current || op.epoch !== epoch) {
+          queueRef.current.shift();
+          continue;
+        }
+        try {
+          let response: WorkspaceMutationResponse;
+          if (op.kind === 'command') {
+            response = await repository.applyCommand({
+              requestId: op.requestId,
+              expectedRevision: confirmedRevisionRef.current,
+              command: op.command,
+            });
+          } else if (op.kind === 'reconcile') {
+            response = await repository.reconcileWorkspace({
+              requestId: op.requestId,
+              expectedRevision: confirmedRevisionRef.current,
+              announceBlockedCap: op.announceBlockedCap,
+            });
+          } else if (op.kind === 'reset') {
+            response = await repository.resetWorkspace({
+              requestId: op.requestId,
+              expectedRevision: confirmedRevisionRef.current,
+            });
+          } else {
+            response = await repository.importWorkspace({
+              requestId: op.requestId,
+              expectedRevision: confirmedRevisionRef.current,
+              jsonText: op.jsonText,
+            });
+          }
+
+          if (!mountedRef.current || epochRef.current !== epoch) return;
+          queueRef.current.shift();
+          adoptServerSnapshot({
+            revision: response.revision,
+            state: response.state,
+            todayKey: response.todayKey,
+            updatedAt: response.updatedAt,
+          });
+          if (queueRef.current.length === 0) {
+            stateRef.current = response.state;
+            setState(response.state);
+            setPersistenceStatus('saved');
+            setPersistenceError(null);
+          }
+          applyServerToasts(response, op);
+        } catch (error) {
+          if (!mountedRef.current) return;
+          queueRef.current = [];
+          epochRef.current += 1;
+
+          if (error instanceof ApiError && error.status === 401) {
+            const fallback = confirmedStateRef.current;
+            stateRef.current = fallback;
+            setState(fallback);
+            setPersistenceStatus('error');
+            setPersistenceError('Your session expired. Please sign in again.');
+            onSessionExpired?.();
+            return;
+          }
+
+          const conflict = extractConflictSnapshot(error);
+          if (conflict) {
+            adoptServerSnapshot({
+              revision: conflict.revision,
+              state: conflict.state,
+              todayKey: conflict.todayKey,
+              updatedAt: conflict.updatedAt,
+            });
+            stateRef.current = conflict.state;
+            setState(conflict.state);
+            setPersistenceStatus('saved');
+            setPersistenceError(null);
+            pushToast('Workspace changed elsewhere — latest server state loaded.', 'honey');
+            return;
+          }
+
+          const message =
+            error instanceof Error && error.message
+              ? error.message
+              : 'Unable to sync with the workspace server.';
+          const fallback = confirmedStateRef.current;
+          stateRef.current = fallback;
+          setState(fallback);
+          setPersistenceStatus('error');
+          setPersistenceError(message);
+          pushToast(message, 'blush');
+          return;
+        }
+      }
+    } finally {
+      drainingRef.current = false;
+    }
+  }, [
+    cloudMode,
+    repository,
+    adoptServerSnapshot,
+    applyServerToasts,
+    onSessionExpired,
+    pushToast,
+  ]);
+
+  const enqueueOperation = useCallback(
+    (op: QueueOperation) => {
+      queueRef.current.push(op);
+      setPersistenceStatus('saving');
+      void drainQueue();
+    },
+    [drainQueue]
+  );
+
+  const executeCommand = useCallback(
+    <TResult = unknown,>(command: WorkspaceCommand): CommandOutcome<TResult> => {
+      const requestId = makeRequestId();
+      const ctx = createCommandContext(requestId, {
+        todayKey: todayKeyRef.current,
+        nowMs: Date.now(),
+      });
+      const outcome = applyWorkspaceCommand(stateRef.current, command, ctx) as CommandOutcome<TResult>;
+
+      if (outcome.rejected) {
+        pushToast(outcome.rejected.message, 'blush');
+        return outcome;
+      }
+
+      if (!cloudMode) {
+        if (outcome.changed) {
+          stateRef.current = outcome.state;
+          setState(outcome.state);
+        }
+        for (const toast of outcome.toasts) pushToast(toast.message, toast.tone);
+        return outcome;
+      }
+
+      if (!outcome.changed) {
+        // Business-rule rejection/no-op (e.g. insufficient Coins, duplicate claim):
+        // report honestly without sending an unnecessary server command.
+        for (const toast of outcome.toasts) pushToast(toast.message, toast.tone);
+        return outcome;
+      }
+
+      stateRef.current = outcome.state;
+      setState(outcome.state);
+      enqueueOperation({
+        kind: 'command',
+        requestId,
+        command,
+        epoch: epochRef.current,
+      });
+      return outcome;
+    },
+    [cloudMode, enqueueOperation, pushToast]
+  );
+
+  // -------------------------------------------------------------------------
+  // Persistence status subscription & legacy local mode only effects
+  // -------------------------------------------------------------------------
+
   useEffect(() => {
+    if (cloudMode) return;
     return defaultLocalRepository.subscribeStatus((status, detail) => {
       setPersistenceStatus(status);
       if (status === 'saved' && detail) {
@@ -285,16 +567,17 @@ export function UniverseProvider({ children }: { children: React.ReactNode }) {
         setMigrationError(defaultLocalRepository.getMigrationError());
       }
     });
-  }, []);
+  }, [cloudMode]);
 
-  // Cross-tab synchronization: prevent duplicate active timers and stale overwrites
+  // Cross-tab synchronization (legacy local mode only)
   useEffect(() => {
+    if (cloudMode) return;
     const onStorage = (e: StorageEvent) => {
       if (e.key !== WORKSPACE_STORAGE_KEY || !e.newValue) return;
       try {
-        const res = validateImportJson(e.newValue, createInitialUniverseState);
+        const res = validateImportJson(e.newValue, () => createCleanUniverseState());
         if (res.ok && res.state) {
-          const synced = reconcileAchievements(res.state, getLocalDateKey()).state;
+          const synced = reconcileAllRewards(res.state, getLocalDateKey()).state;
           skipNextPersistRef.current = true;
           stateRef.current = synced;
           setState(synced);
@@ -306,16 +589,17 @@ export function UniverseProvider({ children }: { children: React.ReactNode }) {
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
-  }, []);
+  }, [cloudMode]);
 
-  // Persist sequentially to LocalRepository on every state update (except external cross-tab sync)
+  // Persist sequentially to LocalRepository only in legacy local mode
   useEffect(() => {
+    if (cloudMode) return;
     if (skipNextPersistRef.current) {
       skipNextPersistRef.current = false;
       return;
     }
-    void defaultLocalRepository.save(state);
-  }, [state]);
+    pendingPersistRef.current = defaultLocalRepository.save(state);
+  }, [state, cloudMode]);
 
   // Apply theme & reduced motion cleanly on <html>
   useEffect(() => {
@@ -338,1121 +622,718 @@ export function UniverseProvider({ children }: { children: React.ReactNode }) {
     document.documentElement.classList.toggle('reduced-motion', state.settings.reducedMotion);
   }, [state.settings.reducedMotion]);
 
-  const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
-  }, []);
+  // -------------------------------------------------------------------------
+  // Reward reconciliation / Garden progression sync
+  // -------------------------------------------------------------------------
 
-  const pushToast = useCallback((message: string, tone: ToastMessage['tone'] = 'sage') => {
-    const id = makeId('toast');
-    setToasts((prev) => [...prev.slice(-2), { id, message, tone }]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3200);
-  }, []);
-
-  const applyWithAchievements = useCallback(
-    (next: UniverseState): UniverseState => {
-      const result = reconcileAchievements(next, todayKey);
-      if (result.newlyUnlocked.length > 0) {
-        const first = result.newlyUnlocked[0];
-        window.setTimeout(() => {
-          pushToast(`Achievement unlocked: ${first.title} (+${first.xpBonus} XP)`, 'honey');
-        }, 80);
+  const runRewardSync = useCallback(
+    async (announce: boolean): Promise<void> => {
+      if (cloudMode) {
+        if (!repository) return;
+        if (
+          queueRef.current.some(
+            (op) => op.kind === 'reconcile' && op.announceBlockedCap === announce
+          )
+        ) {
+          return;
+        }
+        const requestId = makeRequestId();
+        enqueueOperation({
+          kind: 'reconcile',
+          requestId,
+          announceBlockedCap: announce,
+          epoch: epochRef.current,
+        });
+        return;
       }
-      return result.state;
+
+      if (defaultLocalRepository.isMigrationAborted()) return;
+      try {
+        await pendingPersistRef.current;
+      } catch {
+        // Persistence errors are reported by the repository status listener.
+      }
+      await runWithCrossTabLock('hakku-mari-garden-rewards', () => {
+        let latest = stateRef.current;
+        const latestRaw = defaultLocalRepository.readLatestRaw();
+        if (latestRaw) {
+          const parsed = validateImportJson(latestRaw, () => createCleanUniverseState());
+          if (parsed.ok && parsed.state) latest = parsed.state;
+        }
+        const currentToday = getLocalDateKey();
+        const result = reconcileAllRewards(latest, currentToday, Date.now());
+        if (result.changed) {
+          const saved = defaultLocalRepository.saveImmediate(result.state);
+          if (!saved.ok) {
+            if (announce) pushToast(saved.error ?? 'Could not save synchronized rewards.', 'blush');
+            return;
+          }
+          skipNextPersistRef.current = true;
+          stateRef.current = result.state;
+          setState(result.state);
+        }
+        const { toasts: syncToasts, blockedCapKey } = buildRewardSyncToasts(
+          result,
+          result.state,
+          {
+            announceBlockedCap: announce,
+            lastBlockedCapKey: lastBlockedCapToastRef.current,
+          }
+        );
+        if (blockedCapKey) lastBlockedCapToastRef.current = blockedCapKey;
+        else if (result.coinsAwarded > 0) lastBlockedCapToastRef.current = '';
+        for (const toast of syncToasts) pushToast(toast.message, toast.tone);
+      });
     },
-    [pushToast, todayKey]
+    [cloudMode, repository, enqueueOperation, pushToast]
   );
 
-  const awardXpOnce = useCallback((sourceKey: string, label: string, xp: number): boolean => {
-    const prev = stateRef.current;
-    if (prev.forest.rewardHistory.some((r) => r.sourceKey === sourceKey)) {
-      return false;
-    }
-    const next: UniverseState = {
-      ...prev,
-      forest: {
-        ...prev.forest,
-        xp: prev.forest.xp + xp,
-        rewardHistory: trimRewardHistory([
-          { id: makeId('rew'), date: getLocalDateKey(), sourceKey, label, xp },
-          ...prev.forest.rewardHistory,
-        ]),
-      },
+  // Cloud: reconcile on mount only (not on every state change).
+  useEffect(() => {
+    if (!cloudMode) return;
+    const timer = window.setTimeout(() => {
+      void runRewardSync(false);
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [cloudMode, runRewardSync]);
+
+  // Legacy local: automatic reconciliation on mount and state/day changes.
+  useEffect(() => {
+    if (cloudMode) return;
+    const timer = window.setTimeout(() => {
+      void runRewardSync(false);
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [cloudMode, state, todayKey, runRewardSync]);
+
+  // Reconcile promptly when the tab regains focus or becomes visible again.
+  useEffect(() => {
+    if (!cloudMode) return;
+    const onFocus = () => {
+      void runRewardSync(false);
     };
-    stateRef.current = next;
-    setState(next);
-    return true;
-  }, []);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void runRewardSync(false);
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [cloudMode, runRewardSync]);
+
+  useEffect(() => {
+    if (cloudMode) return;
+    const onFocus = () => {
+      void runRewardSync(false);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void runRewardSync(false);
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [cloudMode, runRewardSync]);
+
+  // Date rollover handling: local mode rolls todayKey locally; cloud mode keeps
+  // the server-provided todayKey and only requests a server reconcile when the
+  // local calendar day changes.
+  useEffect(() => {
+    if (cloudMode) {
+      let lastLocalDate = getLocalDateKey();
+      const check = () => {
+        const current = getLocalDateKey();
+        if (current !== lastLocalDate) {
+          lastLocalDate = current;
+          void runRewardSync(false);
+        }
+      };
+      const interval = window.setInterval(check, 60_000);
+      window.addEventListener('focus', check);
+      document.addEventListener('visibilitychange', check);
+      return () => {
+        window.clearInterval(interval);
+        window.removeEventListener('focus', check);
+        document.removeEventListener('visibilitychange', check);
+      };
+    }
+
+    const checkDate = () => {
+      const current = getLocalDateKey();
+      setTodayKey((prev) => (prev === current ? prev : current));
+    };
+    const interval = window.setInterval(checkDate, 60_000);
+    window.addEventListener('focus', checkDate);
+    document.addEventListener('visibilitychange', checkDate);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', checkDate);
+      document.removeEventListener('visibilitychange', checkDate);
+    };
+  }, [cloudMode, runRewardSync]);
 
   const levelInfo = useMemo(() => getLevelInfo(state.forest.xp), [state.forest.xp]);
 
-  const updateSettings = useCallback((patch: Partial<UserSettings>) => {
-    setState((prev) => ({
-      ...prev,
-      settings: {
-        ...prev.settings,
-        ...patch,
-        notifications: patch.notifications
-          ? { ...prev.settings.notifications, ...patch.notifications }
-          : prev.settings.notifications,
-      },
-    }));
-  }, []);
+  // -------------------------------------------------------------------------
+  // Settings, reset, import & XP helper
+  // -------------------------------------------------------------------------
 
-  const resetDemoData = useCallback(() => {
-    void defaultLocalRepository.clear();
-    setState(createInitialUniverseState());
-    pushToast('Demo sanctuary restored.', 'sage');
-  }, [pushToast]);
+  const updateSettings = useCallback(
+    (patch: Partial<UserSettings>) => {
+      void executeCommand({ type: 'settings/update', payload: { patch } });
+    },
+    [executeCommand]
+  );
+
+  const resetWorkspaceData = useCallback(() => {
+    const requestId = makeRequestId();
+    if (!cloudMode) {
+      void defaultLocalRepository.clear();
+      const outcome = applyWorkspaceCommand(
+        stateRef.current,
+        { type: 'workspace/reset-clean', payload: {} },
+        createCommandContext(requestId, { todayKey: todayKeyRef.current, nowMs: Date.now() })
+      );
+      if (outcome.rejected) {
+        pushToast(outcome.rejected.message, 'blush');
+        return;
+      }
+      stateRef.current = outcome.state;
+      setState(outcome.state);
+      for (const toast of outcome.toasts) pushToast(toast.message, toast.tone);
+      return;
+    }
+
+    const outcome = applyWorkspaceCommand(
+      stateRef.current,
+      { type: 'workspace/reset-clean', payload: {} },
+      createCommandContext(requestId, { todayKey: todayKeyRef.current, nowMs: Date.now() })
+    );
+    if (outcome.rejected) {
+      pushToast(outcome.rejected.message, 'blush');
+      return;
+    }
+    stateRef.current = outcome.state;
+    setState(outcome.state);
+    enqueueOperation({
+      kind: 'reset',
+      requestId,
+      epoch: epochRef.current,
+    });
+  }, [cloudMode, enqueueOperation, pushToast]);
 
   const importUniverseState = useCallback(
     (jsonText: string): ImportValidationResult => {
-      const result = validateImportJson(jsonText, createInitialUniverseState);
-      if (result.ok && result.state) {
-        const reconciled = reconcileAchievements(result.state, todayKey).state;
+      const result = cloudMode
+        ? validateImportJson(jsonText, () => createCleanUniverseState(), {
+            migrationDate: todayKeyRef.current,
+            nowIso: new Date().toISOString(),
+          })
+        : validateImportJson(jsonText, () => createCleanUniverseState());
+
+      if (!result.ok || !result.state) {
+        pushToast(result.errors[0] ?? 'Backup validation failed.', 'blush');
+        return result;
+      }
+
+      if (!cloudMode) {
+        const reconciled = reconcileAllRewards(result.state, todayKeyRef.current, Date.now()).state;
+        stateRef.current = reconciled;
         setState(reconciled);
         pushToast('Backup restored successfully.', 'sage');
-      } else {
-        pushToast(result.errors[0] ?? 'Backup validation failed.', 'blush');
+        return { ...result, state: reconciled };
       }
-      return result;
+
+      const futureClaimDate = findFutureDatedRewardClaim(result.state, todayKeyRef.current);
+      if (futureClaimDate) {
+        const message = `Backup contains future-dated reward data (${futureClaimDate} is after server date ${todayKeyRef.current}).`;
+        pushToast(message, 'blush');
+        return {
+          ...result,
+          ok: false,
+          state: undefined,
+          errors: [message, ...result.errors],
+        };
+      }
+
+      const requestId = makeRequestId();
+      const reconciled = reconcileAllRewards(result.state, todayKeyRef.current, Date.now()).state;
+      stateRef.current = reconciled;
+      setState(reconciled);
+      enqueueOperation({
+        kind: 'import',
+        requestId,
+        jsonText,
+        epoch: epochRef.current,
+      });
+      return { ...result, state: reconciled };
     },
-    [pushToast, todayKey]
+    [cloudMode, enqueueOperation, pushToast]
   );
 
-  // --- Habits ---
-  const setHabitProgress = useCallback(
-    (habitId: string, value: number, dateKey: string = todayKey) => {
-      const prev = stateRef.current;
-      const habit = prev.habits.find((h) => h.id === habitId);
-      if (!habit) return;
-      const clamped = Math.max(0, Math.round(value));
-      const wasDone = (habit.history[dateKey] ?? 0) >= habit.target;
-      const isDone = clamped >= habit.target;
-      const sourceKey = `habit-${habitId}-${dateKey}`;
-      const existingReward = prev.forest.rewardHistory.find((r) => r.sourceKey === sourceKey);
-
-      let toastMsg: string | null = null;
-      let toastTone: ToastMessage['tone'] = 'sage';
-      let nextForest = prev.forest;
-      if (!wasDone && isDone && !existingReward) {
-        nextForest = {
-          ...prev.forest,
-          xp: prev.forest.xp + habit.xpReward,
-          rewardHistory: trimRewardHistory([
-            { id: makeId('rew'), date: dateKey, sourceKey, label: `${habit.name} bloomed`, xp: habit.xpReward },
-            ...prev.forest.rewardHistory,
-          ]),
-        };
-        toastMsg = `${habit.name} bloomed (+${habit.xpReward} XP)`;
-        toastTone = 'sage';
-      } else if (wasDone && !isDone && existingReward) {
-        // Honest XP reconciliation on undo: remove the reward entry and refund its exact XP
-        nextForest = {
-          ...prev.forest,
-          xp: Math.max(0, prev.forest.xp - existingReward.xp),
-          rewardHistory: prev.forest.rewardHistory.filter((r) => r.sourceKey !== sourceKey),
-        };
-        toastMsg = `${habit.name} undone (-${existingReward.xp} XP reconciled)`;
-        toastTone = 'honey';
-      }
-
-      const updated: UniverseState = {
-        ...prev,
-        forest: nextForest,
-        habits: prev.habits.map((h) =>
-          h.id === habitId
-            ? {
-                ...h,
-                restDates: h.restDates.filter((d) => d !== dateKey),
-                history: { ...h.history, [dateKey]: clamped },
-              }
-            : h
-        ),
-      };
-      const next = applyWithAchievements(updated);
-      stateRef.current = next;
-      setState(next);
-      if (toastMsg) pushToast(toastMsg, toastTone);
+  const awardXpOnce = useCallback(
+    (sourceKey: string, label: string, xp: number): boolean => {
+      const outcome = executeCommand<{ awarded?: boolean }>({
+        type: 'xp/award-once',
+        payload: { sourceKey, label, xp },
+      });
+      return Boolean(outcome.result?.awarded);
     },
-    [applyWithAchievements, pushToast, todayKey]
+    [executeCommand]
+  );
+
+  // -------------------------------------------------------------------------
+  // Habits
+  // -------------------------------------------------------------------------
+
+  const setHabitProgress = useCallback(
+    (habitId: string, value: number, dateKey?: string) => {
+      void executeCommand({ type: 'habit/set-progress', payload: { habitId, value, dateKey } });
+    },
+    [executeCommand]
   );
 
   const toggleHabitComplete = useCallback(
-    (habitId: string, dateKey: string = todayKey) => {
-      const habit = state.habits.find((h) => h.id === habitId);
-      if (!habit) return;
-      const done = (habit.history[dateKey] ?? 0) >= habit.target;
-      setHabitProgress(habitId, done ? 0 : habit.target, dateKey);
+    (habitId: string, dateKey?: string) => {
+      void executeCommand({ type: 'habit/toggle-complete', payload: { habitId, dateKey } });
     },
-    [setHabitProgress, state.habits, todayKey]
+    [executeCommand]
   );
 
   const toggleHabitRestDay = useCallback(
-    (habitId: string, dateKey: string = todayKey) => {
-      setState((prev) => ({
-        ...prev,
-        habits: prev.habits.map((h) => {
-          if (h.id !== habitId) return h;
-          const isRest = h.restDates.includes(dateKey);
-          return {
-            ...h,
-            restDates: isRest ? h.restDates.filter((d) => d !== dateKey) : [...h.restDates, dateKey],
-          };
-        }),
-      }));
-      pushToast('Rest day updated gently — no penalty.', 'lavender' as ToastMessage['tone']);
+    (habitId: string, dateKey?: string) => {
+      void executeCommand({ type: 'habit/toggle-rest-day', payload: { habitId, dateKey } });
     },
-    [pushToast, todayKey]
+    [executeCommand]
   );
 
-  const toggleHabitPaused = useCallback((habitId: string) => {
-    setState((prev) => ({
-      ...prev,
-      habits: prev.habits.map((h) => (h.id === habitId ? { ...h, paused: !h.paused } : h)),
-    }));
-  }, []);
+  const toggleHabitPaused = useCallback(
+    (habitId: string) => {
+      void executeCommand({ type: 'habit/toggle-paused', payload: { habitId } });
+    },
+    [executeCommand]
+  );
 
-  const archiveHabit = useCallback((habitId: string) => {
-    setState((prev) => ({
-      ...prev,
-      habits: prev.habits.map((h) => (h.id === habitId ? { ...h, archived: !h.archived } : h)),
-    }));
-    pushToast('Habit archive updated.', 'honey');
-  }, [pushToast]);
+  const archiveHabit = useCallback(
+    (habitId: string) => {
+      void executeCommand({ type: 'habit/archive', payload: { habitId } });
+    },
+    [executeCommand]
+  );
 
-  const deleteHabit = useCallback((habitId: string) => {
-    setState((prev) => {
-      const next: UniverseState = {
-        ...prev,
-        habits: prev.habits.filter((h) => h.id !== habitId),
-        goals: prev.goals.map((g) =>
-          g.linkedHabitIds.includes(habitId)
-            ? { ...g, linkedHabitIds: g.linkedHabitIds.filter((id) => id !== habitId) }
-            : g
-        ),
-      };
-      stateRef.current = next;
-      return next;
-    });
-    pushToast('Habit removed from your garden.', 'blush');
-  }, [pushToast]);
+  const deleteHabit = useCallback(
+    (habitId: string) => {
+      void executeCommand({ type: 'habit/delete', payload: { habitId } });
+    },
+    [executeCommand]
+  );
 
   const saveHabit = useCallback(
-    (input: Omit<Habit, 'id' | 'history' | 'restDates' | 'createdAt'> & { id?: string }) => {
-      setState((prev) => {
-        if (input.id) {
-          return {
-            ...prev,
-            habits: prev.habits.map((h) => (h.id === input.id ? { ...h, ...input } : h)),
-          };
-        }
-        const created: Habit = {
-          ...input,
-          id: makeId('h'),
-          history: {},
-          restDates: [],
-          createdAt: todayKey,
-        };
-        return { ...prev, habits: [...prev.habits, created] };
-      });
-      pushToast(input.id ? 'Habit updated.' : 'New blossom planted in your garden.', 'sage');
+    (habit: Omit<Habit, 'id' | 'history' | 'restDates' | 'createdAt'> & { id?: string }) => {
+      void executeCommand({ type: 'habit/save', payload: { habit } });
     },
-    [pushToast, todayKey]
+    [executeCommand]
   );
 
-  // --- Tasks & Events ---
-  const saveTask = useCallback((task: Omit<TaskItem, 'id'> & { id?: string }) => {
-    setState((prev) => {
-      if (task.id) {
-        return { ...prev, tasks: prev.tasks.map((t) => (t.id === task.id ? { ...t, ...task } : t)) };
-      }
-      return { ...prev, tasks: [{ ...task, id: makeId('t') }, ...prev.tasks] };
-    });
-    pushToast(task.id ? 'Task updated.' : 'Task added to your planner.', 'sage');
-  }, [pushToast]);
+  // -------------------------------------------------------------------------
+  // Planner, Calendar & Focus
+  // -------------------------------------------------------------------------
 
-  const toggleTaskComplete = useCallback((taskId: string) => {
-    const prev = stateRef.current;
-    const target = prev.tasks.find((t) => t.id === taskId);
-    if (!target) return;
-    const nextDone = !target.completed;
-    const sourceKey = `task-${taskId}`;
-    const existingReward = prev.forest.rewardHistory.find((r) => r.sourceKey === sourceKey);
+  const saveTask = useCallback(
+    (task: Omit<TaskItem, 'id'> & { id?: string }) => {
+      void executeCommand({ type: 'task/save', payload: { task } });
+    },
+    [executeCommand]
+  );
 
-    let nextForest = prev.forest;
-    let toastMsg: string | null = null;
-    let toastTone: ToastMessage['tone'] = 'sage';
-    if (nextDone && !existingReward) {
-      nextForest = {
-        ...prev.forest,
-        xp: prev.forest.xp + 15,
-        rewardHistory: trimRewardHistory([
-          { id: makeId('rew'), date: todayKey, sourceKey, label: `Task completed: ${target.title}`, xp: 15 },
-          ...prev.forest.rewardHistory,
-        ]),
-      };
-      toastMsg = 'Task completed (+15 XP)';
-      toastTone = 'sage';
-    } else if (!nextDone && existingReward) {
-      nextForest = {
-        ...prev.forest,
-        xp: Math.max(0, prev.forest.xp - existingReward.xp),
-        rewardHistory: prev.forest.rewardHistory.filter((r) => r.sourceKey !== sourceKey),
-      };
-      toastMsg = `Task reopened (-${existingReward.xp} XP reconciled)`;
-      toastTone = 'honey';
-    }
+  const toggleTaskComplete = useCallback(
+    (taskId: string) => {
+      void executeCommand({ type: 'task/toggle-complete', payload: { taskId } });
+    },
+    [executeCommand]
+  );
 
-    const updated: UniverseState = {
-      ...prev,
-      forest: nextForest,
-      tasks: prev.tasks.map((t) => (t.id === taskId ? { ...t, completed: nextDone } : t)),
-    };
-    const next = applyWithAchievements(updated);
-    stateRef.current = next;
-    setState(next);
-    if (toastMsg) pushToast(toastMsg, toastTone);
-  }, [applyWithAchievements, pushToast, todayKey]);
+  const deleteTask = useCallback(
+    (taskId: string) => {
+      void executeCommand({ type: 'task/delete', payload: { taskId } });
+    },
+    [executeCommand]
+  );
 
-  const deleteTask = useCallback((taskId: string) => {
-    const prev = stateRef.current;
-    const next: UniverseState = {
-      ...prev,
-      tasks: prev.tasks.filter((t) => t.id !== taskId),
-      goals: prev.goals.map((g) =>
-        g.linkedTaskIds.includes(taskId)
-          ? { ...g, linkedTaskIds: g.linkedTaskIds.filter((id) => id !== taskId) }
-          : g
-      ),
-      activeTimer:
-        prev.activeTimer?.linkedTaskId === taskId
-          ? { ...prev.activeTimer, linkedTaskId: undefined }
-          : prev.activeTimer,
-    };
-    stateRef.current = next;
-    setState(next);
-    pushToast('Task removed.', 'blush');
-  }, [pushToast]);
+  const saveEvent = useCallback(
+    (event: Omit<CalendarEvent, 'id'> & { id?: string }) => {
+      void executeCommand({ type: 'event/save', payload: { event } });
+    },
+    [executeCommand]
+  );
 
-  const saveEvent = useCallback((event: Omit<CalendarEvent, 'id'> & { id?: string }) => {
-    setState((prev) => {
-      if (event.id) {
-        return { ...prev, events: prev.events.map((e) => (e.id === event.id ? { ...e, ...event } : e)) };
-      }
-      return { ...prev, events: [...prev.events, { ...event, id: makeId('e') }] };
-    });
-    pushToast(event.id ? 'Event updated.' : 'Event added to your calendar.', 'sage');
-  }, [pushToast]);
-
-  const deleteEvent = useCallback((eventId: string) => {
-    setState((prev) => ({ ...prev, events: prev.events.filter((e) => e.id !== eventId) }));
-    pushToast('Event removed.', 'blush');
-  }, [pushToast]);
+  const deleteEvent = useCallback(
+    (eventId: string) => {
+      void executeCommand({ type: 'event/delete', payload: { eventId } });
+    },
+    [executeCommand]
+  );
 
   const logFocusSession = useCallback(() => {
-    const nowMs = Date.now();
-    const session: FocusSession = {
-      id: makeId('fs'),
-      dedupKey: `quick-${nowMs}`,
-      date: todayKey,
-      startedAt: new Date(nowMs - 25 * 60_000).toISOString(),
-      endedAt: new Date(nowMs).toISOString(),
-      mode: 'pomodoro',
-      category: 'Deep Work',
-      label: 'Focus block',
-      focusedSeconds: 25 * 60,
-    };
-    setState((prev) =>
-      applyWithAchievements({
-        ...prev,
-        focusSessions: [session, ...prev.focusSessions],
-        focusSessionsCompleted: prev.focusSessionsCompleted + 1,
-        forest: {
-          ...prev.forest,
-          xp: prev.forest.xp + 25,
-          rewardHistory: trimRewardHistory([
-            { id: makeId('rew'), date: todayKey, sourceKey: `focus-${session.id}`, label: 'Focus block completed', xp: 25 },
-            ...prev.forest.rewardHistory,
-          ]),
-        },
-      })
-    );
-    pushToast('Focus session complete (+25 XP)', 'honey');
-  }, [applyWithAchievements, pushToast, todayKey]);
+    void executeCommand({ type: 'focus/log-quick', payload: {} });
+  }, [executeCommand]);
 
   const updateActiveTimer = useCallback(
     (updater: (prev: ActiveTimerState) => ActiveTimerState) => {
       const prev = stateRef.current;
       const current = prev.activeTimer ?? createIdleTimer();
       const nextTimer = updater(current);
-      const next: UniverseState = { ...prev, activeTimer: nextTimer };
-      stateRef.current = next;
-      setState(next);
+      void executeCommand({ type: 'timer/set', payload: { timer: nextTimer } });
     },
-    []
+    [executeCommand]
   );
 
   const completeAndSaveFocusSession = useCallback(
     (notes?: string): FocusSession | null => {
-      const prev = stateRef.current;
-      if (!prev.activeTimer) {
-        pushToast('Focus at least 5 seconds before saving a session.', 'honey');
-        return null;
-      }
-      const session = buildFocusSessionFromTimer(prev.activeTimer, Date.now(), notes);
-      if (!session) {
-        pushToast('Focus at least 5 seconds before saving a session.', 'honey');
-        return null;
-      }
-
-      const isDup = prev.focusSessions.some(
-        (s) => s.id === session.id || (session.dedupKey && s.dedupKey === session.dedupKey)
-      );
-      if (isDup) {
-        const cleared: UniverseState = { ...prev, activeTimer: null };
-        stateRef.current = cleared;
-        setState(cleared);
-        pushToast('This focus session was already saved.', 'honey');
-        return null;
-      }
-
-      const xpAward = Math.min(60, Math.max(10, Math.round(session.focusedSeconds / 60)));
-      const addedMinutes = Math.max(1, Math.round(session.focusedSeconds / 60));
-      const nextTasks = session.linkedTaskId
-        ? prev.tasks.map((t) =>
-            t.id === session.linkedTaskId
-              ? { ...t, actualMinutes: (t.actualMinutes ?? 0) + addedMinutes }
-              : t
-          )
-        : prev.tasks;
-
-      const updated: UniverseState = {
-        ...prev,
-        tasks: nextTasks,
-        focusSessions: [session, ...prev.focusSessions],
-        focusSessionsCompleted: prev.focusSessionsCompleted + 1,
-        activeTimer: null,
-        forest: {
-          ...prev.forest,
-          xp: prev.forest.xp + xpAward,
-          rewardHistory: trimRewardHistory([
-            {
-              id: makeId('rew'),
-              date: session.date,
-              sourceKey: `focus-${session.id}`,
-              label: `Focus: ${session.label}`,
-              xp: xpAward,
-            },
-            ...prev.forest.rewardHistory,
-          ]),
-        },
-      };
-      const next = applyWithAchievements(updated);
-      stateRef.current = next;
-      setState(next);
-      const mins = Math.max(1, Math.round(session.focusedSeconds / 60));
-      pushToast(`Focus session saved (${mins} min).`, 'sage');
-      return session;
+      const outcome = executeCommand<{ session?: FocusSession | null }>({
+        type: 'focus/complete-timer',
+        payload: notes !== undefined ? { notes } : {},
+      });
+      return outcome.result?.session ?? null;
     },
-    [applyWithAchievements, pushToast]
+    [executeCommand]
   );
 
   const discardActiveTimer = useCallback(() => {
-    setState((prev) => ({
-      ...prev,
-      activeTimer: createIdleTimer({
-        mode: prev.activeTimer?.mode ?? 'pomodoro',
-        focusDurationMinutes: prev.activeTimer?.focusDurationMinutes ?? 25,
-        breakDurationMinutes: prev.activeTimer?.breakDurationMinutes ?? 5,
-        category: prev.activeTimer?.category ?? 'Deep Work',
-      }),
-    }));
-    pushToast('Timer reset — no session saved.', 'honey');
-  }, [pushToast]);
+    void executeCommand({ type: 'timer/discard', payload: {} });
+  }, [executeCommand]);
 
   const deleteFocusSession = useCallback(
     (id: string) => {
-      const prev = stateRef.current;
-      const target = prev.focusSessions.find((s) => s.id === id);
-      if (!target) return;
-      const nextSessions = prev.focusSessions.filter((s) => s.id !== id);
-      const sourceKey = `focus-${id}`;
-      const existingReward = prev.forest.rewardHistory.find((r) => r.sourceKey === sourceKey);
-      const minutesToSubtract = Math.max(1, Math.round(target.focusedSeconds / 60));
-
-      const nextTasks = target.linkedTaskId
-        ? prev.tasks.map((t) =>
-            t.id === target.linkedTaskId
-              ? { ...t, actualMinutes: Math.max(0, (t.actualMinutes ?? 0) - minutesToSubtract) }
-              : t
-          )
-        : prev.tasks;
-
-      const nextForest = existingReward
-        ? {
-            ...prev.forest,
-            xp: Math.max(0, prev.forest.xp - existingReward.xp),
-            rewardHistory: prev.forest.rewardHistory.filter((r) => r.sourceKey !== sourceKey),
-          }
-        : prev.forest;
-
-      const next: UniverseState = {
-        ...prev,
-        tasks: nextTasks,
-        forest: nextForest,
-        focusSessions: nextSessions,
-        focusSessionsCompleted: nextSessions.length,
-      };
-      stateRef.current = next;
-      setState(next);
-      pushToast(
-        existingReward
-          ? `Focus session removed (-${existingReward.xp} XP reconciled).`
-          : 'Focus session removed.',
-        'blush'
-      );
+      void executeCommand({ type: 'focus/delete', payload: { id } });
     },
-    [pushToast]
+    [executeCommand]
   );
 
-  // --- Health ---
-  const pourWaterGlass = useCallback((ml?: number) => {
-    const time = new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
-    setState((prev) => {
-      const existing = prev.waterLogs[todayKey] ?? {
-        date: todayKey,
-        glasses: 0,
-        mlPerGlass: 250,
-        goalGlasses: 8,
-        entries: [],
-      };
-      const pourMl = ml ?? existing.mlPerGlass;
-      const nextGlasses = existing.glasses + 1;
-      const updatedLog = {
-        ...existing,
-        glasses: nextGlasses,
-        entries: [...existing.entries, { id: makeId('w'), time, ml: pourMl }],
-      };
+  // -------------------------------------------------------------------------
+  // Health
+  // -------------------------------------------------------------------------
 
-      // Sync water habit gently if present
-      const nextHabits = prev.habits.map((h) =>
-        h.id === 'h-water' ? { ...h, history: { ...h.history, [todayKey]: nextGlasses } } : h
-      );
-
-      let nextForest = prev.forest;
-      const sourceKey = `water-goal-${todayKey}`;
-      if (nextGlasses >= existing.goalGlasses && !prev.forest.rewardHistory.some((r) => r.sourceKey === sourceKey)) {
-        nextForest = {
-          ...prev.forest,
-          xp: prev.forest.xp + 25,
-          rewardHistory: trimRewardHistory([
-            { id: makeId('rew'), date: todayKey, sourceKey, label: 'Daily hydration goal reached', xp: 25 },
-            ...prev.forest.rewardHistory,
-          ]),
-        };
-      }
-
-      return applyWithAchievements({
-        ...prev,
-        habits: nextHabits,
-        forest: nextForest,
-        waterLogs: { ...prev.waterLogs, [todayKey]: updatedLog },
-      });
-    });
-    pushToast('Fresh glass poured.', 'sage');
-  }, [applyWithAchievements, pushToast, todayKey]);
+  const pourWaterGlass = useCallback(
+    (ml?: number) => {
+      void executeCommand({ type: 'water/pour', payload: ml !== undefined ? { ml } : {} });
+    },
+    [executeCommand]
+  );
 
   const removeLastWaterGlass = useCallback(() => {
-    setState((prev) => {
-      const existing = prev.waterLogs[todayKey];
-      if (!existing || existing.glasses <= 0) return prev;
-      const nextGlasses = existing.glasses - 1;
-      const sourceKey = `water-goal-${todayKey}`;
-      const existingReward = prev.forest.rewardHistory.find((r) => r.sourceKey === sourceKey);
-      const nextForest =
-        nextGlasses < existing.goalGlasses && existingReward
-          ? {
-              ...prev.forest,
-              xp: Math.max(0, prev.forest.xp - existingReward.xp),
-              rewardHistory: prev.forest.rewardHistory.filter((r) => r.sourceKey !== sourceKey),
-            }
-          : prev.forest;
-      return {
-        ...prev,
-        forest: nextForest,
-        habits: prev.habits.map((h) =>
-          h.id === 'h-water' ? { ...h, history: { ...h.history, [todayKey]: nextGlasses } } : h
-        ),
-        waterLogs: {
-          ...prev.waterLogs,
-          [todayKey]: {
-            ...existing,
-            glasses: nextGlasses,
-            entries: existing.entries.slice(0, -1),
-          },
-        },
-      };
-    });
-  }, [todayKey]);
+    void executeCommand({ type: 'water/remove-last', payload: {} });
+  }, [executeCommand]);
 
-  const setWaterSettings = useCallback((mlPerGlass: number, goalGlasses: number) => {
-    setState((prev) => {
-      const existing = prev.waterLogs[todayKey] ?? {
-        date: todayKey,
-        glasses: 0,
-        mlPerGlass: 250,
-        goalGlasses: 8,
-        entries: [],
-      };
-      return {
-        ...prev,
-        waterLogs: {
-          ...prev.waterLogs,
-          [todayKey]: {
-            ...existing,
-            mlPerGlass: Math.max(100, Math.min(1000, mlPerGlass)),
-            goalGlasses: Math.max(1, Math.min(20, goalGlasses)),
-          },
-        },
-      };
-    });
-    pushToast('Hydration target saved.', 'sage');
-  }, [pushToast, todayKey]);
+  const setWaterSettings = useCallback(
+    (mlPerGlass: number, goalGlasses: number) => {
+      void executeCommand({ type: 'water/settings', payload: { mlPerGlass, goalGlasses } });
+    },
+    [executeCommand]
+  );
 
-  const logSleep = useCallback((entry: Omit<SleepEntry, 'id' | 'durationHours'> & { id?: string }) => {
-    const durationHours = calculateSleepDurationHours(entry.bedtime, entry.wakeTime);
-    setState((prev) => {
-      const existsIndex = prev.sleepLogs.findIndex((s) => s.date === entry.date || (entry.id && s.id === entry.id));
-      const nextEntry: SleepEntry = {
-        ...entry,
-        id: existsIndex >= 0 ? prev.sleepLogs[existsIndex].id : makeId('sl'),
-        durationHours,
-      };
-      const nextLogs =
-        existsIndex >= 0
-          ? prev.sleepLogs.map((s, idx) => (idx === existsIndex ? nextEntry : s))
-          : [nextEntry, ...prev.sleepLogs].sort((a, b) => b.date.localeCompare(a.date));
-      return { ...prev, sleepLogs: nextLogs };
-    });
-    pushToast('Sleep log saved.', 'sage');
-  }, [pushToast]);
+  const logSleep = useCallback(
+    (entry: Omit<SleepEntry, 'id' | 'durationHours'> & { id?: string }) => {
+      void executeCommand({ type: 'sleep/log', payload: { entry } });
+    },
+    [executeCommand]
+  );
 
-  const addWorkout = useCallback((entry: Omit<WorkoutEntry, 'id'>) => {
-    setState((prev) => ({
-      ...prev,
-      workouts: [{ ...entry, id: makeId('wo') }, ...prev.workouts],
-    }));
-    awardXpOnce(`workout-${entry.date}-${entry.type}`, `${entry.type} logged`, 20);
-    pushToast('Workout added to your log.', 'sage');
-  }, [awardXpOnce, pushToast]);
+  const addWorkout = useCallback(
+    (entry: Omit<WorkoutEntry, 'id'>) => {
+      void executeCommand({ type: 'workout/add', payload: { entry } });
+    },
+    [executeCommand]
+  );
 
-  const deleteWorkout = useCallback((id: string) => {
-    setState((prev) => ({ ...prev, workouts: prev.workouts.filter((w) => w.id !== id) }));
-    pushToast('Workout removed.', 'blush');
-  }, [pushToast]);
+  const deleteWorkout = useCallback(
+    (id: string) => {
+      void executeCommand({ type: 'workout/delete', payload: { id } });
+    },
+    [executeCommand]
+  );
 
-  const addBodyMetric = useCallback((weightKg: number, waistCm?: number, restingHr?: number, notes?: string) => {
-    setState((prev) => ({
-      ...prev,
-      bodyMetrics: [
-        ...prev.bodyMetrics,
-        { id: makeId('bm'), date: todayKey, weightKg, waistCm, restingHr, notes },
-      ].sort((a, b) => a.date.localeCompare(b.date)),
-    }));
-    pushToast('Body measurement recorded.', 'sage');
-  }, [pushToast, todayKey]);
-
-  // --- Journal ---
-  const saveJournalEntry = useCallback((entry: Omit<JournalEntry, 'id' | 'createdAt'> & { id?: string }) => {
-    const prev = stateRef.current;
-    if (entry.id) {
-      const next: UniverseState = {
-        ...prev,
-        journalEntries: prev.journalEntries.map((j) => (j.id === entry.id ? { ...j, ...entry } : j)),
-      };
-      stateRef.current = next;
-      setState(next);
-      pushToast('Entry updated.', 'sage');
-      return;
-    }
-    const created: JournalEntry = {
-      ...entry,
-      id: makeId('j'),
-      createdAt: new Date().toISOString(),
-    };
-    const sourceKey = `journal-date-${entry.date}`;
-    let nextForest = prev.forest;
-    let awarded = false;
-    if (!prev.forest.rewardHistory.some((r) => r.sourceKey === sourceKey)) {
-      awarded = true;
-      nextForest = {
-        ...prev.forest,
-        xp: prev.forest.xp + 20,
-        rewardHistory: trimRewardHistory([
-          { id: makeId('rew'), date: todayKey, sourceKey, label: 'Private reflection written', xp: 20 },
-          ...prev.forest.rewardHistory,
-        ]),
-      };
-    }
-    const next = applyWithAchievements({
-      ...prev,
-      forest: nextForest,
-      journalEntries: [created, ...prev.journalEntries],
-      journalDraft: null,
-    });
-    stateRef.current = next;
-    setState(next);
-    pushToast(awarded ? 'Reflection saved (+20 XP)' : 'Reflection saved.', 'sage');
-  }, [applyWithAchievements, pushToast, todayKey]);
-
-  const deleteJournalEntry = useCallback((id: string) => {
-    setState((prev) => ({ ...prev, journalEntries: prev.journalEntries.filter((j) => j.id !== id) }));
-    pushToast('Journal entry deleted.', 'blush');
-  }, [pushToast]);
-
-  const saveJournalDraft = useCallback((draft: JournalDraft | null) => {
-    setState((prev) => ({ ...prev, journalDraft: draft }));
-  }, []);
-
-  const saveDiaryPage = useCallback((dateKey: string, content: string) => {
-    setState((prev) => {
-      const trimmed = content.trim();
-      const nextPages = { ...(prev.diaryPages ?? {}) };
-      if (!trimmed) {
-        // Empty diary pages must never persist
-        delete nextPages[dateKey];
-        return { ...prev, diaryPages: nextPages };
-      }
-      nextPages[dateKey] = {
-        date: dateKey,
-        content,
-        updatedAt: new Date().toISOString(),
-      };
-      return applyWithAchievements({ ...prev, diaryPages: nextPages });
-    });
-  }, [applyWithAchievements]);
-
-  // --- Goals ---
-  const saveGoal = useCallback((goal: Omit<Goal, 'id'> & { id?: string }) => {
-    setState((prev) => {
-      if (goal.id) {
-        return applyWithAchievements({
-          ...prev,
-          goals: prev.goals.map((g) => (g.id === goal.id ? { ...g, ...goal } : g)),
-        });
-      }
-      return applyWithAchievements({
-        ...prev,
-        goals: [{ ...goal, status: goal.status ?? 'active', priority: goal.priority ?? 'medium', checklist: goal.checklist ?? [], id: makeId('g') }, ...prev.goals],
+  const addBodyMetric = useCallback(
+    (weightKg: number, waistCm?: number, restingHr?: number, notes?: string) => {
+      void executeCommand({
+        type: 'body-metric/add',
+        payload: { weightKg, waistCm, restingHr, notes },
       });
-    });
-    pushToast(goal.id ? 'Goal updated.' : 'Goal added to your horizon.', 'sage');
-  }, [applyWithAchievements, pushToast]);
+    },
+    [executeCommand]
+  );
 
-  const toggleGoalMilestone = useCallback((goalId: string, milestoneId: string) => {
-    const prev = stateRef.current;
-    let awarded = false;
-    let refunded = 0;
-    let nextForest = prev.forest;
-    const nextGoals = prev.goals.map((g) => {
-      if (g.id !== goalId) return g;
-      return {
-        ...g,
-        milestones: g.milestones.map((m) => {
-          if (m.id !== milestoneId) return m;
-          const done = !m.completed;
-          const sourceKey = `milestone-${goalId}-${milestoneId}`;
-          const existingReward = nextForest.rewardHistory.find((r) => r.sourceKey === sourceKey);
-          if (done && !existingReward) {
-            awarded = true;
-            nextForest = {
-              ...nextForest,
-              xp: nextForest.xp + 40,
-              rewardHistory: trimRewardHistory([
-                { id: makeId('rew'), date: todayKey, sourceKey, label: `Milestone: ${m.title}`, xp: 40 },
-                ...nextForest.rewardHistory,
-              ]),
-            };
-          } else if (!done && existingReward) {
-            refunded += existingReward.xp;
-            nextForest = {
-              ...nextForest,
-              xp: Math.max(0, nextForest.xp - existingReward.xp),
-              rewardHistory: nextForest.rewardHistory.filter((r) => r.sourceKey !== sourceKey),
-            };
-          }
-          return { ...m, completed: done };
-        }),
-      };
-    });
-    const next = applyWithAchievements({ ...prev, goals: nextGoals, forest: nextForest });
-    stateRef.current = next;
-    setState(next);
-    if (awarded) pushToast('Milestone reached (+40 XP)', 'honey');
-    else if (refunded > 0) pushToast(`Milestone undone (-${refunded} XP reconciled)`, 'honey');
-  }, [applyWithAchievements, pushToast, todayKey]);
+  // -------------------------------------------------------------------------
+  // Journal & Diary
+  // -------------------------------------------------------------------------
 
-  const toggleGoalChecklistItem = useCallback((goalId: string, itemId: string) => {
-    setState((prev) =>
-      applyWithAchievements({
-        ...prev,
-        goals: prev.goals.map((g) =>
-          g.id === goalId
-            ? {
-                ...g,
-                checklist: (g.checklist ?? []).map((c) =>
-                  c.id === itemId ? { ...c, done: !c.done } : c
-                ),
-              }
-            : g
-        ),
-      })
-    );
-  }, [applyWithAchievements]);
+  const saveJournalEntry = useCallback(
+    (entry: Omit<JournalEntry, 'id' | 'createdAt'> & { id?: string }) => {
+      void executeCommand({ type: 'journal/save', payload: { entry } });
+    },
+    [executeCommand]
+  );
 
-  const toggleGoalCompleted = useCallback((goalId: string) => {
-    setState((prev) =>
-      applyWithAchievements({
-        ...prev,
-        goals: prev.goals.map((g) => {
-          if (g.id !== goalId) return g;
-          const nextStatus = g.status === 'completed' ? 'active' : 'completed';
-          return { ...g, status: nextStatus };
-        }),
-      })
-    );
-    pushToast('Goal status updated.', 'sage');
-  }, [applyWithAchievements, pushToast]);
+  const deleteJournalEntry = useCallback(
+    (id: string) => {
+      void executeCommand({ type: 'journal/delete', payload: { id } });
+    },
+    [executeCommand]
+  );
 
-  const archiveGoal = useCallback((goalId: string) => {
-    setState((prev) => ({
-      ...prev,
-      goals: prev.goals.map((g) => {
-        if (g.id !== goalId) return g;
-        return { ...g, status: g.status === 'archived' ? 'active' : 'archived' };
-      }),
-    }));
-    pushToast('Goal archive updated.', 'honey');
-  }, [pushToast]);
+  const saveJournalDraft = useCallback(
+    (draft: JournalDraft | null) => {
+      void executeCommand({ type: 'journal/save-draft', payload: { draft } });
+    },
+    [executeCommand]
+  );
 
-  const deleteGoal = useCallback((id: string) => {
-    setState((prev) => ({ ...prev, goals: prev.goals.filter((g) => g.id !== id) }));
-    pushToast('Goal removed.', 'blush');
-  }, [pushToast]);
+  const saveDiaryPage = useCallback(
+    (dateKey: string, content: string) => {
+      void executeCommand({ type: 'diary/save', payload: { dateKey, content } });
+    },
+    [executeCommand]
+  );
 
-  // --- Vision ---
-  const saveVisionItem = useCallback((item: Omit<VisionItem, 'id' | 'createdAt'> & { id?: string }) => {
-    setState((prev) => {
-      if (item.id) {
-        return { ...prev, visionItems: prev.visionItems.map((v) => (v.id === item.id ? { ...v, ...item } : v)) };
-      }
-      return { ...prev, visionItems: [{ ...item, id: makeId('v'), createdAt: todayKey }, ...prev.visionItems] };
-    });
-    pushToast(item.id ? 'Vision card updated.' : 'Added to your vision board.', 'sage');
-  }, [pushToast, todayKey]);
+  // -------------------------------------------------------------------------
+  // Goals
+  // -------------------------------------------------------------------------
 
-  const toggleVisionCompleted = useCallback((id: string) => {
-    setState((prev) => ({
-      ...prev,
-      visionItems: prev.visionItems.map((v) => (v.id === id ? { ...v, completed: !v.completed } : v)),
-    }));
-  }, []);
+  const saveGoal = useCallback(
+    (goal: Omit<Goal, 'id'> & { id?: string }) => {
+      void executeCommand({ type: 'goal/save', payload: { goal } });
+    },
+    [executeCommand]
+  );
 
-  const deleteVisionItem = useCallback((id: string) => {
-    setState((prev) => ({ ...prev, visionItems: prev.visionItems.filter((v) => v.id !== id) }));
-    pushToast('Vision item removed.', 'blush');
-  }, [pushToast]);
+  const toggleGoalMilestone = useCallback(
+    (goalId: string, milestoneId: string) => {
+      void executeCommand({
+        type: 'goal/toggle-milestone',
+        payload: { goalId, milestoneId },
+      });
+    },
+    [executeCommand]
+  );
 
-  // --- Forest ---
-  const toggleDecorationPlaced = useCallback((id: string) => {
-    setState((prev) => ({
-      ...prev,
-      forest: {
-        ...prev.forest,
-        decorations: prev.forest.decorations.map((d) => (d.id === id ? { ...d, placed: !d.placed } : d)),
-      },
-    }));
-  }, []);
+  const toggleGoalChecklistItem = useCallback(
+    (goalId: string, itemId: string) => {
+      void executeCommand({
+        type: 'goal/toggle-checklist-item',
+        payload: { goalId, itemId },
+      });
+    },
+    [executeCommand]
+  );
 
-  // --- Finance ---
-  const saveTransaction = useCallback((tx: Omit<Transaction, 'id'> & { id?: string }) => {
-    setState((prev) => {
-      if (tx.id) {
-        return {
-          ...prev,
-          finance: {
-            ...prev.finance,
-            transactions: prev.finance.transactions.map((item) => (item.id === tx.id ? { ...item, ...tx } : item)),
-          },
-        };
-      }
-      return {
-        ...prev,
-        finance: {
-          ...prev.finance,
-          transactions: [{ ...tx, id: makeId('tx') }, ...prev.finance.transactions],
-        },
-      };
-    });
-    pushToast(tx.id ? 'Transaction updated.' : 'Demo transaction added.', 'sage');
-  }, [pushToast]);
+  const toggleGoalCompleted = useCallback(
+    (goalId: string) => {
+      void executeCommand({ type: 'goal/toggle-completed', payload: { goalId } });
+    },
+    [executeCommand]
+  );
 
-  const deleteTransaction = useCallback((id: string) => {
-    setState((prev) => ({
-      ...prev,
-      finance: {
-        ...prev.finance,
-        transactions: prev.finance.transactions.filter((t) => t.id !== id),
-      },
-    }));
-    pushToast('Transaction deleted.', 'blush');
-  }, [pushToast]);
+  const archiveGoal = useCallback(
+    (goalId: string) => {
+      void executeCommand({ type: 'goal/archive', payload: { goalId } });
+    },
+    [executeCommand]
+  );
 
-  const updateBudgetLimit = useCallback((id: string, monthlyLimitBdt: number) => {
-    setState((prev) => ({
-      ...prev,
-      finance: {
-        ...prev.finance,
-        budgets: prev.finance.budgets.map((b) => (b.id === id ? { ...b, monthlyLimitBdt: Math.max(0, monthlyLimitBdt) } : b)),
-      },
-    }));
-  }, []);
+  const deleteGoal = useCallback(
+    (id: string) => {
+      void executeCommand({ type: 'goal/delete', payload: { id } });
+    },
+    [executeCommand]
+  );
 
-  const contributeSavings = useCallback((id: string, deltaBdt: number) => {
-    setState((prev) => ({
-      ...prev,
-      finance: {
-        ...prev.finance,
-        savingsGoals: prev.finance.savingsGoals.map((g) =>
-          g.id === id ? { ...g, savedBdt: Math.min(g.targetBdt * 1.5, Math.max(0, g.savedBdt + deltaBdt)) } : g
-        ),
-      },
-    }));
-    pushToast('Savings goal updated.', 'sage');
-  }, [pushToast]);
+  // -------------------------------------------------------------------------
+  // Vision & Forest
+  // -------------------------------------------------------------------------
 
-  // --- Learning ---
-  const updateBookPages = useCallback((id: string, pagesRead: number) => {
-    setState((prev) => ({
-      ...prev,
-      learning: {
-        ...prev.learning,
-        books: prev.learning.books.map((b) => {
-          if (b.id !== id) return b;
-          const clamped = Math.max(0, Math.min(b.totalPages, pagesRead));
-          return {
-            ...b,
-            pagesRead: clamped,
-            status: clamped >= b.totalPages ? 'Finished' : clamped > 0 ? 'Reading' : 'Queue',
-          };
-        }),
-      },
-    }));
-    pushToast('Reading progress updated.', 'sage');
-  }, [pushToast]);
+  const saveVisionItem = useCallback(
+    (item: Omit<VisionItem, 'id' | 'createdAt'> & { id?: string }) => {
+      void executeCommand({ type: 'vision/save', payload: { item } });
+    },
+    [executeCommand]
+  );
 
-  const addBook = useCallback((book: Omit<BookItem, 'id'>) => {
-    setState((prev) => ({
-      ...prev,
-      learning: {
-        ...prev.learning,
-        books: [{ ...book, id: makeId('bk') }, ...prev.learning.books],
-      },
-    }));
-    pushToast('Book added to your shelf.', 'sage');
-  }, [pushToast]);
+  const toggleVisionCompleted = useCallback(
+    (id: string) => {
+      void executeCommand({ type: 'vision/toggle-completed', payload: { id } });
+    },
+    [executeCommand]
+  );
 
-  const deleteBook = useCallback((id: string) => {
-    setState((prev) => ({
-      ...prev,
-      learning: { ...prev.learning, books: prev.learning.books.filter((b) => b.id !== id) },
-    }));
-  }, []);
+  const deleteVisionItem = useCallback(
+    (id: string) => {
+      void executeCommand({ type: 'vision/delete', payload: { id } });
+    },
+    [executeCommand]
+  );
 
-  const advanceCourseLesson = useCallback((id: string) => {
-    setState((prev) => ({
-      ...prev,
-      learning: {
-        ...prev.learning,
-        courses: prev.learning.courses.map((c) =>
-          c.id === id ? { ...c, completedLessons: Math.min(c.totalLessons, c.completedLessons + 1) } : c
-        ),
-      },
-    }));
-    pushToast('Lesson marked complete.', 'sage');
-  }, [pushToast]);
+  const toggleDecorationPlaced = useCallback(
+    (id: string) => {
+      void executeCommand({ type: 'forest/toggle-decoration', payload: { id } });
+    },
+    [executeCommand]
+  );
 
-  const addStudySession = useCallback((topic: string, durationMinutes: number) => {
-    setState((prev) => ({
-      ...prev,
-      learning: {
-        ...prev.learning,
-        studySessions: [{ id: makeId('ss'), date: todayKey, topic, durationMinutes }, ...prev.learning.studySessions],
-      },
-    }));
-    awardXpOnce(`study-${todayKey}-${topic}`, `Study session: ${topic}`, 20);
-    pushToast('Study session logged.', 'sage');
-  }, [awardXpOnce, pushToast, todayKey]);
+  // -------------------------------------------------------------------------
+  // Finance
+  // -------------------------------------------------------------------------
 
-  // --- Career ---
-  const toggleCareerGoal = useCallback((id: string) => {
-    setState((prev) => ({
-      ...prev,
-      career: {
-        ...prev.career,
-        goals: prev.career.goals.map((g) => (g.id === id ? { ...g, done: !g.done } : g)),
-      },
-    }));
-  }, []);
+  const saveTransaction = useCallback(
+    (tx: Omit<Transaction, 'id'> & { id?: string }) => {
+      void executeCommand({ type: 'finance/save-transaction', payload: { tx } });
+    },
+    [executeCommand]
+  );
 
-  const toggleProjectMilestone = useCallback((projectId: string, milestoneId: string) => {
-    setState((prev) => ({
-      ...prev,
-      career: {
-        ...prev.career,
-        projects: prev.career.projects.map((p) =>
-          p.id === projectId
-            ? { ...p, milestones: p.milestones.map((m) => (m.id === milestoneId ? { ...m, done: !m.done } : m)) }
-            : p
-        ),
-      },
-    }));
-  }, []);
+  const deleteTransaction = useCallback(
+    (id: string) => {
+      void executeCommand({ type: 'finance/delete-transaction', payload: { id } });
+    },
+    [executeCommand]
+  );
 
-  const addCareerProject = useCallback((project: Omit<CareerProject, 'id'>) => {
-    setState((prev) => ({
-      ...prev,
-      career: { ...prev.career, projects: [{ ...project, id: makeId('cp') }, ...prev.career.projects] },
-    }));
-    pushToast('Project added.', 'sage');
-  }, [pushToast]);
+  const updateBudgetLimit = useCallback(
+    (id: string, monthlyLimitBdt: number) => {
+      void executeCommand({
+        type: 'finance/update-budget',
+        payload: { id, monthlyLimitBdt },
+      });
+    },
+    [executeCommand]
+  );
 
-  const saveJobApplication = useCallback((app: Omit<JobApplication, 'id'> & { id?: string }) => {
-    setState((prev) => {
-      if (app.id) {
-        return {
-          ...prev,
-          career: {
-            ...prev.career,
-            applications: prev.career.applications.map((a) => (a.id === app.id ? { ...a, ...app } : a)),
-          },
-        };
-      }
-      return {
-        ...prev,
-        career: {
-          ...prev.career,
-          applications: [{ ...app, id: makeId('ja') }, ...prev.career.applications],
-        },
-      };
-    });
-    pushToast(app.id ? 'Application updated.' : 'Application tracked.', 'sage');
-  }, [pushToast]);
+  const contributeSavings = useCallback(
+    (id: string, deltaBdt: number) => {
+      void executeCommand({ type: 'finance/contribute-savings', payload: { id, deltaBdt } });
+    },
+    [executeCommand]
+  );
 
-  const deleteJobApplication = useCallback((id: string) => {
-    setState((prev) => ({
-      ...prev,
-      career: { ...prev.career, applications: prev.career.applications.filter((a) => a.id !== id) },
-    }));
-  }, []);
+  // -------------------------------------------------------------------------
+  // Learning
+  // -------------------------------------------------------------------------
 
-  const updateInterviewNotes = useCallback((notes: string) => {
-    setState((prev) => ({ ...prev, career: { ...prev.career, interviewNotes: notes } }));
-  }, []);
+  const updateBookPages = useCallback(
+    (id: string, pagesRead: number) => {
+      void executeCommand({ type: 'learning/update-book-pages', payload: { id, pagesRead } });
+    },
+    [executeCommand]
+  );
 
-  // --- Peace & Namaj Tracker ---
-  const logPeaceSession = useCallback((kind: PeaceSession['kind'], durationMinutes: number, notes?: string) => {
-    setState((prev) => ({
-      ...prev,
-      peaceSessions: [{ id: makeId('pc'), date: todayKey, kind, durationMinutes, notes }, ...prev.peaceSessions],
-      forest: {
-        ...prev.forest,
-        xp: prev.forest.xp + 20,
-        rewardHistory: trimRewardHistory([
-          { id: makeId('rew'), date: todayKey, sourceKey: `peace-${Date.now()}`, label: `${kind} (${durationMinutes} min)`, xp: 20 },
-          ...prev.forest.rewardHistory,
-        ]),
-      },
-    }));
-    pushToast('Quiet session saved (+20 XP)', 'sage');
-  }, [pushToast, todayKey]);
+  const addBook = useCallback(
+    (book: Omit<BookItem, 'id'>) => {
+      void executeCommand({ type: 'learning/add-book', payload: { book } });
+    },
+    [executeCommand]
+  );
+
+  const deleteBook = useCallback(
+    (id: string) => {
+      void executeCommand({ type: 'learning/delete-book', payload: { id } });
+    },
+    [executeCommand]
+  );
+
+  const advanceCourseLesson = useCallback(
+    (id: string) => {
+      void executeCommand({ type: 'learning/advance-lesson', payload: { id } });
+    },
+    [executeCommand]
+  );
+
+  const addStudySession = useCallback(
+    (topic: string, durationMinutes: number) => {
+      void executeCommand({
+        type: 'learning/add-study-session',
+        payload: { topic, durationMinutes },
+      });
+    },
+    [executeCommand]
+  );
+
+  // -------------------------------------------------------------------------
+  // Career
+  // -------------------------------------------------------------------------
+
+  const toggleCareerGoal = useCallback(
+    (id: string) => {
+      void executeCommand({ type: 'career/toggle-goal', payload: { id } });
+    },
+    [executeCommand]
+  );
+
+  const toggleProjectMilestone = useCallback(
+    (projectId: string, milestoneId: string) => {
+      void executeCommand({
+        type: 'career/toggle-project-milestone',
+        payload: { projectId, milestoneId },
+      });
+    },
+    [executeCommand]
+  );
+
+  const addCareerProject = useCallback(
+    (project: Omit<CareerProject, 'id'>) => {
+      void executeCommand({ type: 'career/add-project', payload: { project } });
+    },
+    [executeCommand]
+  );
+
+  const saveJobApplication = useCallback(
+    (app: Omit<JobApplication, 'id'> & { id?: string }) => {
+      void executeCommand({ type: 'career/save-job-application', payload: { app } });
+    },
+    [executeCommand]
+  );
+
+  const deleteJobApplication = useCallback(
+    (id: string) => {
+      void executeCommand({ type: 'career/delete-job-application', payload: { id } });
+    },
+    [executeCommand]
+  );
+
+  const updateInterviewNotes = useCallback(
+    (notes: string) => {
+      void executeCommand({ type: 'career/update-interview-notes', payload: { notes } });
+    },
+    [executeCommand]
+  );
+
+  // -------------------------------------------------------------------------
+  // Peace & Namaj Tracker
+  // -------------------------------------------------------------------------
+
+  const logPeaceSession = useCallback(
+    (kind: PeaceSession['kind'], durationMinutes: number, notes?: string) => {
+      void executeCommand({
+        type: 'peace/log-session',
+        payload: { kind, durationMinutes, notes },
+      });
+    },
+    [executeCommand]
+  );
 
   const togglePrayer = useCallback(
     (dateKey: string, prayer: PrayerName) => {
-      const prev = stateRef.current;
-      const existingDay = prev.namajLogs[dateKey];
-      const currentPrayers: Record<PrayerName, boolean> = existingDay
-        ? { ...existingDay.prayers }
-        : { fajr: false, dhuhr: false, asr: false, maghrib: false, isha: false };
-      const nextDone = !currentPrayers[prayer];
-      currentPrayers[prayer] = nextDone;
-
-      const anyCompleted =
-        currentPrayers.fajr ||
-        currentPrayers.dhuhr ||
-        currentPrayers.asr ||
-        currentPrayers.maghrib ||
-        currentPrayers.isha;
-
-      const nextNamajLogs = { ...prev.namajLogs };
-      if (anyCompleted) {
-        nextNamajLogs[dateKey] = {
-          date: dateKey,
-          prayers: currentPrayers,
-          updatedAt: new Date().toISOString(),
-        };
-      } else {
-        delete nextNamajLogs[dateKey];
-      }
-
-      const sourceKey = `namaj-${dateKey}-${prayer}`;
-      const existingReward = prev.forest.rewardHistory.find((r) => r.sourceKey === sourceKey);
-      let nextForest = prev.forest;
-      let toastMsg: string | null = null;
-      let toastTone: ToastMessage['tone'] = 'sage';
-
-      if (nextDone && !existingReward) {
-        nextForest = {
-          ...prev.forest,
-          xp: prev.forest.xp + PRAYER_XP_REWARD,
-          rewardHistory: trimRewardHistory([
-            {
-              id: makeId('rew'),
-              date: dateKey,
-              sourceKey,
-              label: `${PRAYER_LABELS[prayer]} prayer completed`,
-              xp: PRAYER_XP_REWARD,
-            },
-            ...prev.forest.rewardHistory,
-          ]),
-        };
-        toastMsg = `${PRAYER_LABELS[prayer]} marked (+${PRAYER_XP_REWARD} XP)`;
-        toastTone = 'sage';
-      } else if (!nextDone && existingReward) {
-        nextForest = {
-          ...prev.forest,
-          xp: Math.max(0, prev.forest.xp - existingReward.xp),
-          rewardHistory: prev.forest.rewardHistory.filter((r) => r.sourceKey !== sourceKey),
-        };
-        toastMsg = `${PRAYER_LABELS[prayer]} unmarked (-${existingReward.xp} XP reconciled)`;
-        toastTone = 'honey';
-      }
-
-      const next = applyWithAchievements({
-        ...prev,
-        namajLogs: nextNamajLogs,
-        forest: nextForest,
-      });
-      stateRef.current = next;
-      setState(next);
-      if (toastMsg) pushToast(toastMsg, toastTone);
+      void executeCommand({ type: 'prayer/toggle', payload: { dateKey, prayer } });
     },
-    [applyWithAchievements, pushToast]
+    [executeCommand]
   );
 
-  // --- Activity Target System ---
+  // -------------------------------------------------------------------------
+  // Activity Target System
+  // -------------------------------------------------------------------------
+
   const saveActivityTarget = useCallback(
     (input: {
       id?: string;
@@ -1464,685 +1345,284 @@ export function UniverseProvider({ children }: { children: React.ReactNode }) {
       supportsManualLog?: boolean;
       archived?: boolean;
     }) => {
-      const cleanName = input.name.trim();
-      const target = Math.floor(input.dailyTargetMinutes);
-      if (!cleanName || !Number.isInteger(target) || target < 1 || target > 1440) {
-        pushToast('Please enter a valid name and daily target (1–1440 min).', 'blush');
-        return;
-      }
-
-      setState((prev) => {
-        if (input.id) {
-          return {
-            ...prev,
-            activityTargets: prev.activityTargets.map((a) =>
-              a.id === input.id
-                ? {
-                    ...a,
-                    name: cleanName,
-                    dailyTargetMinutes: target,
-                    enabled: input.enabled ?? a.enabled,
-                    tone: input.tone ?? a.tone,
-                    focusCategory: input.focusCategory,
-                    supportsManualLog: input.supportsManualLog ?? a.supportsManualLog,
-                    archived: input.archived ?? a.archived,
-                  }
-                : a
-            ),
-          };
-        }
-        const created: ActivityTarget = {
-          id: makeId('act'),
-          name: cleanName,
-          dailyTargetMinutes: target,
-          enabled: input.enabled ?? true,
-          order: prev.activityTargets.length,
-          tone: input.tone ?? 'lavender',
-          focusCategory: input.focusCategory,
-          supportsManualLog: input.supportsManualLog ?? false,
-          createdAt: new Date().toISOString(),
-          archived: false,
-        };
-        return {
-          ...prev,
-          activityTargets: [...prev.activityTargets, created],
-        };
-      });
-      pushToast(input.id ? 'Activity updated.' : 'Activity target added.', 'sage');
+      void executeCommand({ type: 'activity/save-target', payload: { input } });
     },
-    [pushToast]
+    [executeCommand]
   );
 
-  const toggleActivityTargetEnabled = useCallback((id: string) => {
-    setState((prev) => ({
-      ...prev,
-      activityTargets: prev.activityTargets.map((a) =>
-        a.id === id ? { ...a, enabled: !a.enabled } : a
-      ),
-    }));
-  }, []);
+  const toggleActivityTargetEnabled = useCallback(
+    (id: string) => {
+      void executeCommand({ type: 'activity/toggle-enabled', payload: { id } });
+    },
+    [executeCommand]
+  );
 
   const archiveActivityTarget = useCallback(
     (id: string) => {
-      setState((prev) => ({
-        ...prev,
-        activityTargets: prev.activityTargets.map((a) =>
-          a.id === id ? { ...a, archived: !a.archived } : a
-        ),
-      }));
-      pushToast('Activity archive updated — history preserved.', 'honey');
+      void executeCommand({ type: 'activity/archive-target', payload: { id } });
     },
-    [pushToast]
+    [executeCommand]
   );
 
-  const reorderActivityTargets = useCallback((orderedIds: string[]) => {
-    setState((prev) => {
-      const byId = new Map(prev.activityTargets.map((a) => [a.id, a]));
-      const seen = new Set<string>();
-      const next: ActivityTarget[] = [];
-      for (const id of orderedIds) {
-        const item = byId.get(id);
-        if (item && !seen.has(id)) {
-          seen.add(id);
-          next.push({ ...item, order: next.length });
-        }
-      }
-      for (const item of prev.activityTargets) {
-        if (!seen.has(item.id)) {
-          next.push({ ...item, order: next.length });
-        }
-      }
-      return { ...prev, activityTargets: next };
-    });
-  }, []);
+  const reorderActivityTargets = useCallback(
+    (orderedIds: string[]) => {
+      void executeCommand({ type: 'activity/reorder', payload: { orderedIds } });
+    },
+    [executeCommand]
+  );
 
   const addManualActivityLog = useCallback(
     (activityId: string, dateKey: string, durationMinutes: number, note?: string) => {
-      const mins = Math.floor(durationMinutes);
-      if (!activityId.trim() || !Number.isInteger(mins) || mins < 1 || mins > 1440) {
-        pushToast('Enter a valid duration between 1 and 1440 minutes.', 'blush');
-        return;
-      }
-      const created: ManualActivityLog = {
-        id: makeId('ml'),
-        activityId,
-        date: dateKey,
-        durationMinutes: mins,
-        createdAt: new Date().toISOString(),
-        note: note?.trim() || undefined,
-      };
-      const prev = stateRef.current;
-      const next = applyWithAchievements({
-        ...prev,
-        manualActivityLogs: [created, ...prev.manualActivityLogs],
+      void executeCommand({
+        type: 'activity/add-manual-log',
+        payload: { activityId, dateKey, durationMinutes, note },
       });
-      stateRef.current = next;
-      setState(next);
-      pushToast(`Logged ${mins}m manually.`, 'sage');
     },
-    [applyWithAchievements, pushToast]
+    [executeCommand]
   );
 
   const deleteManualActivityLog = useCallback(
     (id: string) => {
-      setState((prev) => ({
-        ...prev,
-        manualActivityLogs: prev.manualActivityLogs.filter((l) => l.id !== id),
-      }));
-      pushToast('Manual log removed.', 'blush');
+      void executeCommand({ type: 'activity/delete-manual-log', payload: { id } });
     },
-    [pushToast]
+    [executeCommand]
   );
 
-  // --- Memories ---
-  const saveMemory = useCallback((memory: Omit<MemoryItem, 'id'> & { id?: string }) => {
-    setState((prev) => {
-      if (memory.id) {
-        return { ...prev, memories: prev.memories.map((m) => (m.id === memory.id ? { ...m, ...memory } : m)) };
-      }
-      return { ...prev, memories: [{ ...memory, id: makeId('m') }, ...prev.memories] };
-    });
-    pushToast(memory.id ? 'Memory updated.' : 'Memory preserved in your archive.', 'sage');
-  }, [pushToast]);
+  // -------------------------------------------------------------------------
+  // Memories
+  // -------------------------------------------------------------------------
 
-  const deleteMemory = useCallback((id: string) => {
-    setState((prev) => ({ ...prev, memories: prev.memories.filter((m) => m.id !== id) }));
-    pushToast('Memory removed.', 'blush');
-  }, [pushToast]);
+  const saveMemory = useCallback(
+    (memory: Omit<MemoryItem, 'id'> & { id?: string }) => {
+      void executeCommand({ type: 'memory/save', payload: { memory } });
+    },
+    [executeCommand]
+  );
 
-  // --- My Garden (Cozy Fantasy Game) ---
+  const deleteMemory = useCallback(
+    (id: string) => {
+      void executeCommand({ type: 'memory/delete', payload: { id } });
+    },
+    [executeCommand]
+  );
+
+  // -------------------------------------------------------------------------
+  // My Garden (Cozy Fantasy Game)
+  // -------------------------------------------------------------------------
+
   const syncGardenRewardsAndProgression = useCallback(() => {
-    void runWithCrossTabLock('hakku-mari-garden-rewards', () => {
-      // Re-read the latest persisted state inside the lock to prevent cross-tab double claims
-      let latest = stateRef.current;
-      const latestRaw = defaultLocalRepository.readLatestRaw();
-      if (latestRaw) {
-        const parsed = validateImportJson(latestRaw, createInitialUniverseState);
-        if (parsed.ok && parsed.state) {
-          latest = parsed.state;
-        }
-      }
-
-      const nowMs = Date.now();
-      const nowIso = new Date(nowMs).toISOString();
-      const coinRes = claimEligibleActivityCoins(latest, todayKey, nowIso);
-      const progRes = reconcileGardenProgression(coinRes.garden, nowMs, nowIso);
-
-      if (
-        coinRes.claimedCount === 0 &&
-        progRes.xpAdded === 0 &&
-        progRes.newlyUnlockedAchievements.length === 0
-      ) {
-        if (coinRes.blockedByCap.length > 0) {
-          const first = coinRes.blockedByCap[0];
-          pushToast(
-            `Daily cap reached (150 Coins) — ${first.activityName} (+${first.reward}) needs more headroom.`,
-            'honey'
-          );
-        }
-        return;
-      }
-
-      const next: UniverseState = { ...latest, garden: progRes.garden };
-      const saved = defaultLocalRepository.saveImmediate(next);
-      if (!saved.ok) {
-        pushToast(saved.error ?? 'Could not save Garden rewards.', 'blush');
-        return;
-      }
-      skipNextPersistRef.current = true;
-      stateRef.current = next;
-      setState(next);
-
-      if (coinRes.coinsAwarded > 0) {
-        pushToast(`Earned +${coinRes.coinsAwarded} Garden Coins from today's rhythm.`, 'sage');
-      } else if (progRes.xpAdded > 0) {
-        pushToast(`Garden blossomed (+${progRes.xpAdded} Garden XP).`, 'honey');
-      }
-    });
-  }, [pushToast, todayKey]);
+    void runRewardSync(true);
+  }, [runRewardSync]);
 
   const purchaseGardenItem = useCallback(
     (itemId: string, quantity: number = 1): boolean => {
-      const prev = stateRef.current;
-      const res = purchaseGardenItemPure(prev.garden, itemId, quantity, todayKey);
-      if (!res.ok) {
-        pushToast(res.error, 'blush');
-        return false;
-      }
-      const next: UniverseState = { ...prev, garden: res.garden };
-      stateRef.current = next;
-      setState(next);
-      pushToast(`Purchased for ${res.cost} Garden Coins.`, 'sage');
-      return true;
+      const outcome = executeCommand<{ ok?: boolean }>({
+        type: 'garden/purchase',
+        payload: { itemId, quantity },
+      });
+      return Boolean(outcome.result?.ok);
     },
-    [pushToast, todayKey]
+    [executeCommand]
   );
 
   const refundGardenItem = useCallback(
     (itemId: string, quantity: number = 1): boolean => {
-      const prev = stateRef.current;
-      const res = refundGardenItemPure(prev.garden, itemId, quantity, todayKey);
-      if (!res.ok) {
-        pushToast(res.error, 'blush');
-        return false;
-      }
-      const next: UniverseState = { ...prev, garden: res.garden };
-      stateRef.current = next;
-      setState(next);
-      pushToast(`Refunded +${res.refundAmount} Garden Coins (60%).`, 'honey');
-      return true;
+      const outcome = executeCommand<{ ok?: boolean }>({
+        type: 'garden/refund',
+        payload: { itemId, quantity },
+      });
+      return Boolean(outcome.result?.ok);
     },
-    [pushToast, todayKey]
+    [executeCommand]
   );
 
   const plantGardenSeed = useCallback(
     (itemId: string, originX: number, originY: number): boolean => {
-      const prev = stateRef.current;
-      const def = GARDEN_CATALOG_MAP.get(itemId);
-      if (!def || !def.plantable || !def.growthDurationHours) {
-        pushToast('This item cannot be planted.', 'blush');
-        return false;
-      }
-      const owned = prev.garden.inventory[itemId] ?? 0;
-      if (owned < 1) {
-        pushToast(`You have no ${def.name} in your inventory.`, 'blush');
-        return false;
-      }
-      const fp = { originX, originY, width: def.width, height: def.height };
-      if (!isFootprintUnlocked(fp, prev.garden.unlockedRegions)) {
-        pushToast('That tile is outside your unlocked regions.', 'blush');
-        return false;
-      }
-      if (hasCollision(prev.garden, fp)) {
-        pushToast('That spot is already occupied.', 'blush');
-        return false;
-      }
-
-      const nowMs = Date.now();
-      const nowIso = new Date(nowMs).toISOString();
-      const nextInventory = { ...prev.garden.inventory };
-      if (owned - 1 > 0) nextInventory[itemId] = owned - 1;
-      else delete nextInventory[itemId];
-
-      const crop: PlantedCrop = {
-        id: makeId('crop'),
-        itemId,
-        originX,
-        originY,
-        width: def.width,
-        height: def.height,
-        plantedAtIso: nowIso,
-        growthDurationHours: def.growthDurationHours,
-      };
-
-      const progRes = reconcileGardenProgression(
-        {
-          ...prev.garden,
-          inventory: nextInventory,
-          plantedCrops: [...prev.garden.plantedCrops, crop],
-        },
-        nowMs,
-        nowIso
-      );
-
-      const next: UniverseState = { ...prev, garden: progRes.garden };
-      stateRef.current = next;
-      setState(next);
-      pushToast(
-        progRes.xpAdded > 0
-          ? `Planted ${def.name} (+${progRes.xpAdded} Garden XP discovery).`
-          : `Planted ${def.name}.`,
-        'sage'
-      );
-      return true;
+      const outcome = executeCommand<{ ok?: boolean }>({
+        type: 'garden/plant',
+        payload: { itemId, originX, originY },
+      });
+      return Boolean(outcome.result?.ok);
     },
-    [pushToast]
+    [executeCommand]
   );
 
-  // One-time Collect interaction: updates collectedAtIso, collection records & quests ONLY (0 XP, 0 Coins)
   const collectGardenCrop = useCallback(
     (cropId: string): boolean => {
-      const prev = stateRef.current;
-      const crop = prev.garden.plantedCrops.find((c) => c.id === cropId);
-      if (!crop) return false;
-      if (crop.collectedAtIso) return false;
-      if (!getPlantGrowthInfo(crop).isMature) {
-        pushToast('This plant is still growing.', 'honey');
-        return false;
-      }
-      const nowIso = new Date().toISOString();
-      const next: UniverseState = {
-        ...prev,
-        garden: {
-          ...prev.garden,
-          plantedCrops: prev.garden.plantedCrops.map((c) =>
-            c.id === cropId ? { ...c, collectedAtIso: nowIso } : c
-          ),
-        },
-      };
-      stateRef.current = next;
-      setState(next);
-      pushToast('Collected gently — the bloom remains in your garden.', 'sage');
-      return true;
+      const outcome = executeCommand<{ ok?: boolean }>({
+        type: 'garden/collect',
+        payload: { cropId },
+      });
+      return Boolean(outcome.result?.ok);
     },
-    [pushToast]
+    [executeCommand]
   );
 
   const uprootGardenCrop = useCallback(
     (cropId: string) => {
-      const prev = stateRef.current;
-      const crop = prev.garden.plantedCrops.find((c) => c.id === cropId);
-      if (!crop) return;
-      const next: UniverseState = {
-        ...prev,
-        garden: {
-          ...prev.garden,
-          plantedCrops: prev.garden.plantedCrops.filter((c) => c.id !== cropId),
-        },
-      };
-      stateRef.current = next;
-      setState(next);
-      pushToast('Plant cleared — all discoveries and XP remain preserved.', 'honey');
+      void executeCommand({ type: 'garden/uproot', payload: { cropId } });
     },
-    [pushToast]
+    [executeCommand]
   );
 
   const placeGardenObject = useCallback(
     (itemId: string, originX: number, originY: number): boolean => {
-      const prev = stateRef.current;
-      const def = GARDEN_CATALOG_MAP.get(itemId);
-      if (!def || def.plantable) {
-        pushToast('Select a decoration, furniture, or structure to place.', 'blush');
-        return false;
-      }
-      const owned = prev.garden.inventory[itemId] ?? 0;
-      if (owned < 1) {
-        pushToast(`You have no ${def.name} in inventory.`, 'blush');
-        return false;
-      }
-      const fp = { originX, originY, width: def.width, height: def.height };
-      if (!isFootprintUnlocked(fp, prev.garden.unlockedRegions)) {
-        pushToast('That tile is outside your unlocked regions.', 'blush');
-        return false;
-      }
-      if (itemId !== 'dec-path' && hasCollision(prev.garden, fp)) {
-        pushToast('That spot is already occupied.', 'blush');
-        return false;
-      }
-
-      const nowIso = new Date().toISOString();
-      const nextInventory = { ...prev.garden.inventory };
-      if (owned - 1 > 0) nextInventory[itemId] = owned - 1;
-      else delete nextInventory[itemId];
-
-      const obj: PlacedObject = {
-        id: makeId('gobj'),
-        itemId,
-        originX,
-        originY,
-        width: def.width,
-        height: def.height,
-        placedAtIso: nowIso,
-      };
-      const progRes = reconcileGardenProgression({
-        ...prev.garden,
-        inventory: nextInventory,
-        placedObjects: [...prev.garden.placedObjects, obj],
+      const outcome = executeCommand<{ ok?: boolean }>({
+        type: 'garden/place',
+        payload: { itemId, originX, originY },
       });
-      const next: UniverseState = { ...prev, garden: progRes.garden };
-      stateRef.current = next;
-      setState(next);
-      pushToast(`Placed ${def.name}.`, 'sage');
-      return true;
+      return Boolean(outcome.result?.ok);
     },
-    [pushToast]
+    [executeCommand]
   );
 
   const moveGardenObject = useCallback(
     (objectId: string, originX: number, originY: number): boolean => {
-      const prev = stateRef.current;
-      const target = prev.garden.placedObjects.find((o) => o.id === objectId);
-      if (!target || target.protected) return false;
-      const fp = { originX, originY, width: target.width, height: target.height };
-      if (!isFootprintUnlocked(fp, prev.garden.unlockedRegions)) {
-        pushToast('Cannot move outside unlocked regions.', 'blush');
-        return false;
-      }
-      if (target.itemId !== 'dec-path' && hasCollision(prev.garden, fp, objectId)) {
-        pushToast('That spot is already occupied.', 'blush');
-        return false;
-      }
-      const next: UniverseState = {
-        ...prev,
-        garden: {
-          ...prev.garden,
-          placedObjects: prev.garden.placedObjects.map((o) =>
-            o.id === objectId ? { ...o, originX, originY } : o
-          ),
-        },
-      };
-      stateRef.current = next;
-      setState(next);
-      pushToast('Moved peacefully.', 'sage');
-      return true;
+      const outcome = executeCommand<{ ok?: boolean }>({
+        type: 'garden/move',
+        payload: { objectId, originX, originY },
+      });
+      return Boolean(outcome.result?.ok);
     },
-    [pushToast]
+    [executeCommand]
   );
 
   const pickupGardenObject = useCallback(
     (objectId: string): boolean => {
-      const prev = stateRef.current;
-      const target = prev.garden.placedObjects.find((o) => o.id === objectId);
-      if (!target || target.protected) {
-        pushToast('Protected landmarks cannot be picked up.', 'honey');
-        return false;
-      }
-      const nextInventory = {
-        ...prev.garden.inventory,
-        [target.itemId]: (prev.garden.inventory[target.itemId] ?? 0) + 1,
-      };
-      const next: UniverseState = {
-        ...prev,
-        garden: {
-          ...prev.garden,
-          inventory: nextInventory,
-          placedObjects: prev.garden.placedObjects.filter((o) => o.id !== objectId),
-        },
-      };
-      stateRef.current = next;
-      setState(next);
-      pushToast('Stored back in your inventory.', 'sage');
-      return true;
+      const outcome = executeCommand<{ ok?: boolean }>({
+        type: 'garden/pickup',
+        payload: { objectId },
+      });
+      return Boolean(outcome.result?.ok);
     },
-    [pushToast]
+    [executeCommand]
   );
 
   const unlockGardenRegion = useCallback(
     (regionId: GardenRegionId): boolean => {
-      const prev = stateRef.current;
-      const reg = GARDEN_REGION_MAP.get(regionId);
-      if (!reg) return false;
-      if (prev.garden.unlockedRegions.includes(regionId)) return false;
-      const lvl = getGardenLevelInfo(prev.garden.xp).level;
-      if (lvl < reg.unlockLevel) {
-        pushToast(`Requires Garden Level ${reg.unlockLevel}.`, 'blush');
-        return false;
-      }
-      if (prev.garden.coins < reg.coinCost) {
-        pushToast(`Need ${reg.coinCost} Coins to expand.`, 'blush');
-        return false;
-      }
-      const nowIso = new Date().toISOString();
-      const regionXpKey = `g-region-${regionId}`;
-      const regionXp = prev.garden.claimedXpKeys[regionXpKey] ? 0 : 100;
-      const nextClaimedXp = regionXp
-        ? { ...prev.garden.claimedXpKeys, [regionXpKey]: nowIso }
-        : prev.garden.claimedXpKeys;
-
-      const progRes = reconcileGardenProgression({
-        ...prev.garden,
-        coins: prev.garden.coins - reg.coinCost,
-        xp: prev.garden.xp + regionXp,
-        unlockedRegions: [...prev.garden.unlockedRegions, regionId],
-        claimedXpKeys: nextClaimedXp,
-        transactions: appendGardenTransaction(prev.garden.transactions, {
-          id: `gtx-reg-${regionId}`,
-          dateKey: todayKey,
-          createdAt: nowIso,
-          kind: 'expansion',
-          sourceKey: regionXpKey,
-          labelSnapshot: `Unlocked ${reg.name}`,
-          amount: -reg.coinCost,
-        }),
+      const outcome = executeCommand<{ ok?: boolean }>({
+        type: 'garden/unlock-region',
+        payload: { regionId },
       });
-      const next: UniverseState = { ...prev, garden: progRes.garden };
-      stateRef.current = next;
-      setState(next);
-      pushToast(`${reg.name} unlocked! (+${regionXp} Garden XP)`, 'honey');
-      return true;
+      return Boolean(outcome.result?.ok);
     },
-    [pushToast, todayKey]
+    [executeCommand]
   );
 
   const claimGardenQuest = useCallback(
     (questId: string): boolean => {
-      const prev = stateRef.current;
-      const preview = evaluateGardenQuests(prev.garden, todayKey).find((q) => q.id === questId);
-      if (!preview || !preview.completed || preview.claimed) return false;
-
-      void runWithCrossTabLock('hakku-mari-garden-rewards', () => {
-        let latest = stateRef.current;
-        const latestRaw = defaultLocalRepository.readLatestRaw();
-        if (latestRaw) {
-          const parsed = validateImportJson(latestRaw, createInitialUniverseState);
-          if (parsed.ok && parsed.state) latest = parsed.state;
-        }
-        const evaluated = evaluateGardenQuests(latest.garden, todayKey).find((q) => q.id === questId);
-        if (!evaluated || !evaluated.completed || evaluated.claimed) return;
-
-        const nowIso = new Date().toISOString();
-        const next: UniverseState = {
-          ...latest,
-          garden: {
-            ...latest.garden,
-            coins: latest.garden.coins + evaluated.coinReward,
-            xp: latest.garden.xp + evaluated.xpReward,
-            claimedQuestKeys: { ...latest.garden.claimedQuestKeys, [evaluated.claimKey]: nowIso },
-            transactions: appendGardenTransaction(latest.garden.transactions, {
-              id: `gtx-q-${evaluated.claimKey}`,
-              dateKey: todayKey,
-              createdAt: nowIso,
-              kind: 'quest_reward',
-              sourceKey: evaluated.claimKey,
-              labelSnapshot: `Quest: ${evaluated.title}`,
-              amount: evaluated.coinReward,
-            }),
-          },
-        };
-        const saved = defaultLocalRepository.saveImmediate(next);
-        if (!saved.ok) {
-          pushToast(saved.error ?? 'Could not save quest reward.', 'blush');
-          return;
-        }
-        skipNextPersistRef.current = true;
-        stateRef.current = next;
-        setState(next);
-        pushToast(`Quest claimed: +${evaluated.coinReward} Coins · +${evaluated.xpReward} XP`, 'honey');
+      const outcome = executeCommand<{ ok?: boolean }>({
+        type: 'garden/claim-quest',
+        payload: { questId },
       });
-      return true;
+      return Boolean(outcome.result?.ok);
     },
-    [pushToast, todayKey]
+    [executeCommand]
   );
 
   const updateGardenSettings = useCallback(
     (patch: Partial<Pick<GardenState, 'seasonOverride' | 'ambientEnabled'>>) => {
-      setState((prev) => ({
-        ...prev,
-        garden: { ...prev.garden, ...patch },
-      }));
+      void executeCommand({ type: 'garden/update-settings', payload: { patch } });
     },
-    []
+    [executeCommand]
   );
 
-  const value = useMemo<UniverseContextValue>(
-    () => ({
-      state,
-      route,
-      setRoute,
-      todayKey,
-      toasts,
-      pushToast,
-      dismissToast,
-      levelInfo,
-      persistenceStatus,
-      lastSavedAt,
-      persistenceError,
-      migrationAborted,
-      migrationError,
-      updateSettings,
-      resetDemoData,
-      importUniverseState,
-      awardXpOnce,
-      setHabitProgress,
-      toggleHabitComplete,
-      toggleHabitRestDay,
-      toggleHabitPaused,
-      archiveHabit,
-      deleteHabit,
-      saveHabit,
-      saveTask,
-      toggleTaskComplete,
-      deleteTask,
-      saveEvent,
-      deleteEvent,
-      logFocusSession,
-      updateActiveTimer,
-      completeAndSaveFocusSession,
-      discardActiveTimer,
-      deleteFocusSession,
-      pourWaterGlass,
-      removeLastWaterGlass,
-      setWaterSettings,
-      logSleep,
-      addWorkout,
-      deleteWorkout,
-      addBodyMetric,
-      saveJournalEntry,
-      deleteJournalEntry,
-      saveJournalDraft,
-      saveDiaryPage,
-      saveGoal,
-      toggleGoalMilestone,
-      toggleGoalChecklistItem,
-      toggleGoalCompleted,
-      archiveGoal,
-      deleteGoal,
-      saveVisionItem,
-      toggleVisionCompleted,
-      deleteVisionItem,
-      toggleDecorationPlaced,
-      saveTransaction,
-      deleteTransaction,
-      updateBudgetLimit,
-      contributeSavings,
-      updateBookPages,
-      addBook,
-      deleteBook,
-      advanceCourseLesson,
-      addStudySession,
-      toggleCareerGoal,
-      toggleProjectMilestone,
-      addCareerProject,
-      saveJobApplication,
-      deleteJobApplication,
-      updateInterviewNotes,
-      logPeaceSession,
-      togglePrayer,
-      saveActivityTarget,
-      toggleActivityTargetEnabled,
-      archiveActivityTarget,
-      reorderActivityTargets,
-      addManualActivityLog,
-      deleteManualActivityLog,
-      saveMemory,
-      deleteMemory,
-      syncGardenRewardsAndProgression,
-      purchaseGardenItem,
-      refundGardenItem,
-      plantGardenSeed,
-      collectGardenCrop,
-      uprootGardenCrop,
-      placeGardenObject,
-      moveGardenObject,
-      pickupGardenObject,
-      unlockGardenRegion,
-      claimGardenQuest,
-      updateGardenSettings,
-    }),
-    [
-      state, route, setRoute, todayKey, toasts, pushToast, dismissToast, levelInfo,
-      persistenceStatus, lastSavedAt, persistenceError, migrationAborted, migrationError,
-      updateSettings, resetDemoData, importUniverseState, awardXpOnce, setHabitProgress, toggleHabitComplete,
-      toggleHabitRestDay, toggleHabitPaused, archiveHabit, deleteHabit, saveHabit,
-      saveTask, toggleTaskComplete, deleteTask, saveEvent, deleteEvent, logFocusSession,
-      updateActiveTimer, completeAndSaveFocusSession, discardActiveTimer, deleteFocusSession,
-      pourWaterGlass, removeLastWaterGlass, setWaterSettings, logSleep, addWorkout,
-      deleteWorkout, addBodyMetric, saveJournalEntry, deleteJournalEntry, saveJournalDraft, saveDiaryPage,
-      saveGoal, toggleGoalMilestone, toggleGoalChecklistItem, toggleGoalCompleted, archiveGoal, deleteGoal,
-      saveVisionItem, toggleVisionCompleted, deleteVisionItem,
-      toggleDecorationPlaced, saveTransaction, deleteTransaction, updateBudgetLimit,
-      contributeSavings, updateBookPages, addBook, deleteBook, advanceCourseLesson,
-      addStudySession, toggleCareerGoal, toggleProjectMilestone, addCareerProject,
-      saveJobApplication, deleteJobApplication, updateInterviewNotes, logPeaceSession,
-      togglePrayer, saveActivityTarget, toggleActivityTargetEnabled, archiveActivityTarget,
-      reorderActivityTargets, addManualActivityLog, deleteManualActivityLog,
-      saveMemory, deleteMemory,
-      syncGardenRewardsAndProgression, purchaseGardenItem, refundGardenItem,
-      plantGardenSeed, collectGardenCrop, uprootGardenCrop, placeGardenObject,
-      moveGardenObject, pickupGardenObject, unlockGardenRegion, claimGardenQuest,
-      updateGardenSettings,
-    ]
-  );
+  const value: UniverseContextValue = {
+    state,
+    route,
+    setRoute,
+    todayKey,
+    toasts,
+    pushToast,
+    dismissToast,
+    levelInfo,
+    persistenceStatus,
+    lastSavedAt,
+    persistenceError,
+    migrationAborted,
+    migrationError,
+    storageMode,
+    revision,
+    updateSettings,
+    resetWorkspaceData,
+    importUniverseState,
+    awardXpOnce,
+    setHabitProgress,
+    toggleHabitComplete,
+    toggleHabitRestDay,
+    toggleHabitPaused,
+    archiveHabit,
+    deleteHabit,
+    saveHabit,
+    saveTask,
+    toggleTaskComplete,
+    deleteTask,
+    saveEvent,
+    deleteEvent,
+    logFocusSession,
+    updateActiveTimer,
+    completeAndSaveFocusSession,
+    discardActiveTimer,
+    deleteFocusSession,
+    pourWaterGlass,
+    removeLastWaterGlass,
+    setWaterSettings,
+    logSleep,
+    addWorkout,
+    deleteWorkout,
+    addBodyMetric,
+    saveJournalEntry,
+    deleteJournalEntry,
+    saveJournalDraft,
+    saveDiaryPage,
+    saveGoal,
+    toggleGoalMilestone,
+    toggleGoalChecklistItem,
+    toggleGoalCompleted,
+    archiveGoal,
+    deleteGoal,
+    saveVisionItem,
+    toggleVisionCompleted,
+    deleteVisionItem,
+    toggleDecorationPlaced,
+    saveTransaction,
+    deleteTransaction,
+    updateBudgetLimit,
+    contributeSavings,
+    updateBookPages,
+    addBook,
+    deleteBook,
+    advanceCourseLesson,
+    addStudySession,
+    toggleCareerGoal,
+    toggleProjectMilestone,
+    addCareerProject,
+    saveJobApplication,
+    deleteJobApplication,
+    updateInterviewNotes,
+    logPeaceSession,
+    togglePrayer,
+    saveActivityTarget,
+    toggleActivityTargetEnabled,
+    archiveActivityTarget,
+    reorderActivityTargets,
+    addManualActivityLog,
+    deleteManualActivityLog,
+    saveMemory,
+    deleteMemory,
+    syncGardenRewardsAndProgression,
+    purchaseGardenItem,
+    refundGardenItem,
+    plantGardenSeed,
+    collectGardenCrop,
+    uprootGardenCrop,
+    placeGardenObject,
+    moveGardenObject,
+    pickupGardenObject,
+    unlockGardenRegion,
+    claimGardenQuest,
+    updateGardenSettings,
+  };
 
   return <UniverseContext.Provider value={value}>{children}</UniverseContext.Provider>;
 }

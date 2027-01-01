@@ -15,7 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { useUniverse } from '../hooks/useUniverse';
-import { DREAMSCAPE_GARDEN_BLOOM } from '../mockData/initialState';
+import { DREAMSCAPE_GARDEN_BLOOM } from '../constants/images';
 import { getDreamscapePeriod, resolveCurrentDreamscapeDate } from '../services/dreamscapeTime';
 import { DAILY_GARDEN_COIN_CAP, GARDEN_CATALOG_MAP, LANDMARK_ITEMS } from '../services/gardenCatalog';
 import {

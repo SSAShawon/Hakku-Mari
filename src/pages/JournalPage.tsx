@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Edit3, Plus, Save, Search, Trash2 } from 'lucide-react';
 import { useUniverse } from '../hooks/useUniverse';
-import { DREAMSCAPE_LAKE_PEACE } from '../mockData/initialState';
+import { DREAMSCAPE_LAKE_PEACE } from '../constants/images';
 import { countWords, estimateReadingMinutes } from '../services/metrics';
 import { getOffsetDateKey } from '../services/calculations';
 import type { JournalEntry, MoodType } from '../types/universe';

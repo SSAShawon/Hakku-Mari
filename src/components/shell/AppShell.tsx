@@ -13,6 +13,7 @@ import {
   HeartPulse,
   Home,
   Image as ImageIcon,
+  LogOut,
   Menu,
   Moon,
   NotebookPen,
@@ -27,6 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import { useUniverse } from '../../hooks/useUniverse';
+import { useAuth } from '../../auth/AuthContext';
 import type { RouteId } from '../../types/universe';
 import { formatLongDate } from '../../services/calculations';
 import { defaultLocalRepository, readPreV4BackupRaw } from '../../services/repository';
@@ -87,9 +89,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     dismissToast,
     updateSettings,
     levelInfo,
+    persistenceStatus,
+    persistenceError,
+    storageMode,
     migrationAborted,
     migrationError,
   } = useUniverse();
+  const { user, logout } = useAuth();
+  const [loggingOut, setLoggingOut] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -106,6 +113,45 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const toggleTheme = () => {
     updateSettings({ theme: isDark ? 'light' : 'dark' });
   };
+
+  const handleLogout = () => {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    void logout().finally(() => setLoggingOut(false));
+  };
+
+  const syncLabel =
+    storageMode === 'cloud'
+      ? persistenceStatus === 'error'
+        ? 'Sync error'
+        : persistenceStatus === 'saving'
+        ? 'Saving…'
+        : persistenceStatus === 'saved'
+        ? 'Saved'
+        : 'Connected'
+      : persistenceStatus === 'error'
+      ? 'Local error'
+      : persistenceStatus === 'saving'
+      ? 'Saving…'
+      : 'Local only';
+
+  const syncTitle =
+    storageMode === 'cloud'
+      ? persistenceStatus === 'error'
+        ? persistenceError ?? 'Unable to sync with the workspace server.'
+        : persistenceStatus === 'saving'
+        ? 'Saving changes to your cloud workspace…'
+        : 'Your workspace is synced with the server.'
+      : persistenceStatus === 'error'
+      ? persistenceError ?? 'Unable to save locally.'
+      : 'Changes are saved only in this browser.';
+
+  const syncDotClass =
+    persistenceStatus === 'error'
+      ? 'bg-rose-deep dark:bg-[#D8A9BD]'
+      : persistenceStatus === 'saving'
+      ? 'bg-[#C99A4B] dark:bg-[#E3C088]'
+      : 'bg-celestial-mint-deep dark:bg-[#A8C7B7]';
 
   const searchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -338,6 +384,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+            <span
+              data-testid="sync-status-pill"
+              role="status"
+              aria-live="polite"
+              title={syncTitle}
+              className={`hidden sm:inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10.5px] font-medium whitespace-nowrap ${
+                persistenceStatus === 'error'
+                  ? 'border-rose-deep/40 text-rose-deep dark:border-[#D8A9BD]/45 dark:text-[#D8A9BD]'
+                  : 'border-midnight/12 text-ink-muted dark:border-[#F0EDF6]/14 dark:text-[#C3BFD4]'
+              }`}
+            >
+              <span aria-hidden="true" className={`w-1.5 h-1.5 rounded-full ${syncDotClass}`} />
+              {syncLabel}
+            </span>
             <button
               type="button"
               onClick={() => setSearchOpen(true)}
@@ -426,12 +486,23 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 {state.settings.name}
               </span>
             </button>
+
+            <button
+              type="button"
+              onClick={handleLogout}
+              disabled={loggingOut}
+              aria-label="Sign out"
+              title={user ? `Sign out ${user.username}` : 'Sign out'}
+              className="p-2 text-plum/85 hover:text-midnight dark:text-[#C3BFD4] dark:hover:text-[#F0EDF6] transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
           </div>
         </header>
 
         {/* Main View Area */}
         <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-10 pt-7 pb-24 lg:pb-16">
-          {migrationAborted && (
+          {storageMode === 'local' && migrationAborted && (
             <div
               role="alert"
               className="mb-6 rounded-xl border border-misty-rose-deep/45 bg-misty-rose/18 dark:border-[#D8A9BD]/50 dark:bg-[#3A2233]/75 p-4 text-xs text-midnight dark:text-[#F0EDF6] space-y-2.5"

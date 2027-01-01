@@ -3,11 +3,13 @@ import { Award, Check, ChevronLeft, ChevronRight, Moon, Sparkles, Sun, Sunrise, 
 import { useUniverse } from '../../hooks/useUniverse';
 import { getOffsetDateKey } from '../../services/calculations';
 import {
+  NAMAJ_FULL_DAY_MILESTONES,
   PRAYER_LABELS,
   PRAYER_ORDER,
   PRAYER_XP_REWARD,
   calculateNamajStreaks,
   getNamajDayCount,
+  getNamajFullDaysCount,
   getNamajMilestoneStatuses,
   getNamajPeriodSummary,
   getTotalCompletedPrayers,
@@ -49,6 +51,10 @@ export function NamajTrackerPanel() {
   const streaks = useMemo(() => calculateNamajStreaks(namajLogs), [namajLogs]);
   const milestones = useMemo(() => getNamajMilestoneStatuses(totalCompleted), [totalCompleted]);
   const nextMilestone = milestones.find((m) => !m.met);
+  const fullDaysCount = useMemo(
+    () => getNamajFullDaysCount(namajLogs, todayKey),
+    [namajLogs, todayKey]
+  );
 
   const selectedLog = namajLogs[selectedDate];
   const selectedPrayers: Record<PrayerName, boolean> = selectedLog
@@ -484,6 +490,61 @@ export function NamajTrackerPanel() {
             );
           })}
         </div>
+      </SurfaceCard>
+
+      {/* Permanent Full-Day Namaj Badges (5/5 prayers per day) */}
+      <SurfaceCard className="p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-dream-lavender-deep dark:text-[#9DBCD0]">
+            <Award className="w-4 h-4" />
+            <span className="specimen-label">Full-Day Namaj Badges · {fullDaysCount} full day{fullDaysCount === 1 ? '' : 's'}</span>
+          </div>
+          <span className="font-mono text-[10px] text-mist-muted dark:text-[#9893B0] tabular-nums">
+            5 / 5 prayers on the same local date
+          </span>
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+          {NAMAJ_FULL_DAY_MILESTONES.map((ms) => {
+            const unlocked = unlockedBadgeIds.has(ms.id) || fullDaysCount >= ms.daysRequired;
+            const pct = Math.min(100, Math.round((fullDaysCount / ms.daysRequired) * 100));
+            return (
+              <div
+                key={ms.id}
+                className={`rounded-xl border p-3.5 space-y-2 ${
+                  unlocked
+                    ? 'bg-cloud-surface border-dream-lavender-deep/45 dark:bg-[#2A2847] dark:border-[#9DBCD0]/50'
+                    : 'bg-cloud-canvas/55 border-midnight/10 dark:bg-[#17162A]/65 dark:border-[#F0EDF6]/10'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <p className="font-serif-display text-lg text-midnight dark:text-[#F0EDF6] leading-tight">
+                      {ms.title}
+                    </p>
+                    <p className="font-mono text-[9.5px] uppercase tracking-[0.06em] text-mist-muted dark:text-[#9893B0] tabular-nums">
+                      {ms.daysRequired} full days · +{ms.xpBonus} XP once
+                    </p>
+                  </div>
+                  {unlocked && (
+                    <Award className="w-4 h-4 text-dream-lavender-deep dark:text-[#9DBCD0] shrink-0" />
+                  )}
+                </div>
+                <ProgressBar
+                  value={unlocked ? 100 : pct}
+                  tone={unlocked ? 'sage' : 'lavender'}
+                  label={`${ms.title} full-day badge progress`}
+                />
+                <p className="font-mono text-[9.5px] uppercase tracking-[0.06em] text-mist-muted dark:text-[#9893B0] tabular-nums">
+                  {unlocked ? 'Permanently unlocked' : `${fullDaysCount} / ${ms.daysRequired} full days`}
+                </p>
+              </div>
+            );
+          })}
+        </div>
+        <p className="text-[11px] leading-relaxed text-mist-muted dark:text-[#9893B0]">
+          Full-day badges count historical 5/5 prayer days toward progression and stay unlocked permanently once earned.
+          Existing historical progress at migration unlocks badges without retroactive Profile XP; Namaj never grants Garden Coins.
+        </p>
       </SurfaceCard>
     </section>
   );

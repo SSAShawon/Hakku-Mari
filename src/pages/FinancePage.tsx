@@ -132,9 +132,9 @@ export function FinancePage() {
   return (
     <div className="space-y-9 md:space-y-11">
       <PageHeader
-        eyebrow={`Personal ledger · ${currency} (demonstration data)`}
+        eyebrow={`Personal ledger · ${currency}`}
         title="My Finance"
-        subtitle="A calm view of demo inflows, daily spending, quiet allowances, and future reserves. Stored locally for demonstration only."
+        subtitle="A calm view of inflows, daily spending, quiet allowances, and future reserves."
         action={
           <button
             type="button"
@@ -151,12 +151,12 @@ export function FinancePage() {
       <section className="grid grid-cols-1 sm:grid-cols-3 border-y border-midnight/12 dark:border-[#F0EDF6]/12 divide-y sm:divide-y-0 sm:divide-x divide-midnight/10 dark:divide-[#F0EDF6]/10">
         {[
           {
-            label: 'Total inflows (demo)',
+            label: 'Total inflows',
             value: formatMoney(totals.incomeBdt, currency),
             note: `${state.finance.transactions.filter((t) => t.type === 'income').length} credits recorded`,
           },
           {
-            label: 'Total outflows (demo)',
+            label: 'Total outflows',
             value: formatMoney(totals.expenseBdt, currency),
             note: `${state.finance.transactions.filter((t) => t.type === 'expense').length} expenses recorded`,
           },
@@ -183,71 +183,87 @@ export function FinancePage() {
         <section className="lg:col-span-6">
           <SectionTitle index="Distribution" title="Spending by category" meta={`Measured in ${currency}`} />
           <SurfaceCard className="p-5">
-            <div className="h-[240px] flex flex-col sm:flex-row items-center gap-4">
-              <div className="w-full sm:w-1/2 h-[220px]">
-                <ResponsiveContainer width="100%" height="100%">
-                  <PieChart>
-                    <Pie
-                      data={spendingByCategory}
-                      dataKey="display"
-                      nameKey="name"
-                      innerRadius={56}
-                      outerRadius={86}
-                      paddingAngle={2}
-                      stroke="none"
-                    >
-                      {spendingByCategory.map((_, i) => (
-                        <Cell key={i} fill={DREAMSCAPE_CHART_COLORS[i % DREAMSCAPE_CHART_COLORS.length]} />
-                      ))}
-                    </Pie>
-                    <Tooltip formatter={(val: unknown) => [Number(val).toFixed(2), currency]} />
-                  </PieChart>
-                </ResponsiveContainer>
+            {spendingByCategory.length === 0 ? (
+              <div className="h-[240px] flex items-center justify-center px-6 text-center">
+                <p className="text-xs text-ink-muted dark:text-[#C3BFD4]">
+                  No expenses recorded yet. Add a ledger entry to see spending by category.
+                </p>
               </div>
-              <ul className="w-full sm:w-1/2 divide-y divide-midnight/8 dark:divide-[#F0EDF6]/8 text-xs">
-                {spendingByCategory.map((item, i) => (
-                  <li key={item.name} className="py-1.5 flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-2 text-midnight dark:text-[#F0EDF6]">
-                      <span
-                        className="w-2.5 h-2.5 rounded-full shrink-0"
-                        style={{ backgroundColor: DREAMSCAPE_CHART_COLORS[i % DREAMSCAPE_CHART_COLORS.length] }}
-                      />
-                      {item.name}
-                    </span>
-                    <span className="font-mono text-[11px] tabular-nums text-ink-muted dark:text-[#C3BFD4]">
-                      {formatMoney(item.amountBdt, currency)}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </div>
+            ) : (
+              <div className="h-[240px] flex flex-col sm:flex-row items-center gap-4">
+                <div className="w-full sm:w-1/2 h-[220px]">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <PieChart>
+                      <Pie
+                        data={spendingByCategory}
+                        dataKey="display"
+                        nameKey="name"
+                        innerRadius={56}
+                        outerRadius={86}
+                        paddingAngle={2}
+                        stroke="none"
+                      >
+                        {spendingByCategory.map((_, i) => (
+                          <Cell key={i} fill={DREAMSCAPE_CHART_COLORS[i % DREAMSCAPE_CHART_COLORS.length]} />
+                        ))}
+                      </Pie>
+                      <Tooltip formatter={(val: unknown) => [Number(val).toFixed(2), currency]} />
+                    </PieChart>
+                  </ResponsiveContainer>
+                </div>
+                <ul className="w-full sm:w-1/2 divide-y divide-midnight/8 dark:divide-[#F0EDF6]/8 text-xs">
+                  {spendingByCategory.map((item, i) => (
+                    <li key={item.name} className="py-1.5 flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-2 text-midnight dark:text-[#F0EDF6]">
+                        <span
+                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: DREAMSCAPE_CHART_COLORS[i % DREAMSCAPE_CHART_COLORS.length] }}
+                        />
+                        {item.name}
+                      </span>
+                      <span className="font-mono text-[11px] tabular-nums text-ink-muted dark:text-[#C3BFD4]">
+                        {formatMoney(item.amountBdt, currency)}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </SurfaceCard>
         </section>
 
         <section className="lg:col-span-6">
           <SectionTitle index="Summary" title="Cashflow snapshot" meta="Inflows vs outflows vs reserve" />
           <SurfaceCard className="p-5">
-            <div className="h-[240px]">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={cashflowChart} margin={{ top: 10, right: 12, left: 4, bottom: 0 }}>
-                  <CartesianGrid stroke="rgba(169,154,205,0.16)" vertical={false} strokeDasharray="3 3" />
-                  <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#7B7793' }} axisLine={false} tickLine={false} />
-                  <YAxis
-                    width={46}
-                    tickFormatter={(v: number) => (v >= 1000 ? `${Math.round(v / 1000)}k` : String(v))}
-                    tick={{ fontSize: 11, fill: '#7B7793' }}
-                    axisLine={false}
-                    tickLine={false}
-                  />
-                  <Tooltip formatter={(val: unknown) => [Number(val).toLocaleString(), currency]} />
-                  <Bar dataKey="value" radius={[6, 6, 0, 0]} maxBarSize={52}>
-                    <Cell fill="#84AEA2" />
-                    <Cell fill="#D8A9BD" />
-                    <Cell fill="#A99ACD" />
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
+            {state.finance.transactions.length === 0 ? (
+              <div className="h-[240px] flex items-center justify-center px-6 text-center">
+                <p className="text-xs text-ink-muted dark:text-[#C3BFD4]">
+                  No cashflow recorded yet. Your inflows, outflows, and reserve will appear here once you add entries.
+                </p>
+              </div>
+            ) : (
+              <div className="h-[240px]">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={cashflowChart} margin={{ top: 10, right: 12, left: 4, bottom: 0 }}>
+                    <CartesianGrid stroke="rgba(169,154,205,0.16)" vertical={false} strokeDasharray="3 3" />
+                    <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#7B7793' }} axisLine={false} tickLine={false} />
+                    <YAxis
+                      width={46}
+                      tickFormatter={(v: number) => (v >= 1000 ? `${Math.round(v / 1000)}k` : String(v))}
+                      tick={{ fontSize: 11, fill: '#7B7793' }}
+                      axisLine={false}
+                      tickLine={false}
+                    />
+                    <Tooltip formatter={(val: unknown) => [Number(val).toLocaleString(), currency]} />
+                    <Bar dataKey="value" radius={[6, 6, 0, 0]} maxBarSize={52}>
+                      <Cell fill="#84AEA2" />
+                      <Cell fill="#D8A9BD" />
+                      <Cell fill="#A99ACD" />
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            )}
           </SurfaceCard>
         </section>
       </div>
@@ -257,6 +273,11 @@ export function FinancePage() {
         <section className="lg:col-span-6">
           <SectionTitle index="Allowances" title="Monthly budgets" meta="Category spending against calm limits" />
           <div className="space-y-4">
+            {state.finance.budgets.length === 0 && (
+              <p className="text-xs text-ink-muted dark:text-[#C3BFD4]">
+                No monthly budgets configured yet. Budget limits you set will appear here.
+              </p>
+            )}
             {state.finance.budgets.map((b) => {
               const spentMinor = state.finance.transactions
                 .filter((t) => t.type === 'expense' && t.category === b.category)
@@ -281,6 +302,11 @@ export function FinancePage() {
         <section className="lg:col-span-6">
           <SectionTitle index="Reserves" title="Savings goals" meta="Steady cushions for peace of mind" />
           <div className="space-y-4">
+            {state.finance.savingsGoals.length === 0 && (
+              <p className="text-xs text-ink-muted dark:text-[#C3BFD4]">
+                No savings goals yet. Your reserves will appear here once savings goals are added.
+              </p>
+            )}
             {state.finance.savingsGoals.map((g) => {
               const pct = Math.min(100, Math.round((g.savedBdt / Math.max(1, g.targetBdt)) * 100));
               return (
@@ -311,7 +337,7 @@ export function FinancePage() {
         <SectionTitle
           index="Entries"
           title="Transaction ledger"
-          meta="Demonstration figures only"
+          meta={`${state.finance.transactions.length} recorded`}
           action={
             <SegmentedTabs
               options={[
@@ -336,6 +362,15 @@ export function FinancePage() {
             </tr>
           </thead>
           <tbody className="divide-y divide-midnight/10 dark:divide-[#F0EDF6]/10 border-b border-midnight/14 dark:border-[#F0EDF6]/14">
+            {filteredTx.length === 0 && (
+              <tr>
+                <td colSpan={5} className="py-8 text-center text-xs text-ink-muted dark:text-[#C3BFD4]">
+                  {state.finance.transactions.length === 0
+                    ? 'No ledger entries yet. Use Record entry to add your first transaction.'
+                    : 'No entries match this filter.'}
+                </td>
+              </tr>
+            )}
             {filteredTx.map((tx) => (
               <tr key={tx.id} className="hover:bg-lavender/8 dark:hover:bg-[#1F1E37]/65 transition-colors">
                 <td className="py-3 pr-4 font-mono text-[11px] text-ink-muted dark:text-[#C3BFD4] tabular-nums">{tx.date}</td>
@@ -377,7 +412,7 @@ export function FinancePage() {
         </table>
       </section>
 
-      <ModalDialog open={modalOpen} onClose={() => setModalOpen(false)} title={editing ? 'Amend entry' : 'Record demo entry'}>
+      <ModalDialog open={modalOpen} onClose={() => setModalOpen(false)} title={editing ? 'Amend entry' : 'Record entry'}>
         <form onSubmit={handleSave} className="space-y-4">
           {error && (
             <p className="text-xs text-rose-deep dark:text-[#D8A9BD] border border-rose-deep/35 bg-misty-rose/15 px-3 py-2 rounded-lg">
@@ -463,7 +498,7 @@ export function FinancePage() {
         onClose={() => setDeleteTarget(null)}
         onConfirm={() => deleteTarget && deleteTransaction(deleteTarget.id)}
         title="Remove ledger entry?"
-        message={`Delete "${deleteTarget?.title ?? ''}" from your demonstration ledger?`}
+        message={`Delete "${deleteTarget?.title ?? ''}" from your ledger?`}
         confirmLabel="Remove"
       />
     </div>

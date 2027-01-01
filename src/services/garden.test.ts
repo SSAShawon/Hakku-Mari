@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createInitialUniverseState } from '../mockData/initialState';
+import { createCleanUniverseState } from './cleanState';
 import {
   DAILY_GARDEN_COIN_CAP,
   GARDEN_REGIONS,
@@ -157,7 +157,7 @@ test('garden: discovery & first-maturity XP trigger automatically without Collec
 // ---------------------------------------------------------------------------
 
 test('garden: activity coin rewards obey all-or-nothing 150/day cap and ignore Namaj', () => {
-  const base = createInitialUniverseState();
+  const base = createCleanUniverseState();
   const today = getLocalDateKey();
   base.focusSessions = [
     {
@@ -292,8 +292,8 @@ test('garden: pre-v4 backup stores exact raw string, never overwrites valid back
   assert.equal(res4.ok, false);
 });
 
-test('garden: v3->v4 migration preserves all user data and warns on unknown top-level keys', () => {
-  const base = createInitialUniverseState();
+test('garden: v3->v6 migration preserves all user data and warns on unknown top-level keys', () => {
+  const base = createCleanUniverseState();
   const v3 = {
     version: 3,
     settings: { ...base.settings, name: 'Tariq' },
@@ -313,11 +313,11 @@ test('garden: v3->v4 migration preserves all user data and warns on unknown top-
     unknownLegacyField: { note: 'keep in backup' },
   };
 
-  const res = migrateAndSanitizeState(v3, createInitialUniverseState);
+  const res = migrateAndSanitizeState(v3, createCleanUniverseState);
   assert.equal(res.ok, true);
   assert.ok(res.state);
   assert.equal(res.state.version, CURRENT_STATE_VERSION);
-  assert.equal(res.state.version, 4);
+  assert.equal(res.state.version, 6);
   assert.equal(res.state.settings.name, 'Tariq');
   assert.equal(res.state.habits.length, base.habits.length);
   assert.equal(res.state.namajLogs['2026-12-30'].prayers.fajr, true);
@@ -325,8 +325,8 @@ test('garden: v3->v4 migration preserves all user data and warns on unknown top-
   assert.equal(res.state.garden.coins, 75);
   assert.ok(res.warnings.some((w) => w.includes('unknownLegacyField')));
 
-  // Round-trip v4 -> v4 idempotency
-  const roundTrip = validateImportJson(JSON.stringify(res.state), createInitialUniverseState);
+  // Round-trip v6 -> v6 idempotency
+  const roundTrip = validateImportJson(JSON.stringify(res.state), createCleanUniverseState);
   assert.equal(roundTrip.ok, true);
   assert.equal(roundTrip.warnings.length, 0);
   assert.equal(roundTrip.state?.garden.coins, 75);
@@ -346,7 +346,7 @@ test('cleanup fix 1: runWithCrossTabLock executes safely with fallback and preve
 });
 
 test('cleanup fix 2: 150 Coin daily cap survives >500 trimmed transactions via durable dailyCoinTotals', () => {
-  const base = createInitialUniverseState();
+  const base = createCleanUniverseState();
   const today = getLocalDateKey();
 
   // Add 140 Coins of activity rewards today, then push 520 purchase transactions to trim display ledger past 500
@@ -466,14 +466,14 @@ test('cleanup fix 6: corrupted v4 garden state is rejected explicitly instead of
   for (const badGarden of [null, false, 'invalid', 123, { coins: -10 }, { xp: 1.5 }]) {
     const res = validateImportJson(
       JSON.stringify({ version: 4, garden: badGarden }),
-      createInitialUniverseState
+      createCleanUniverseState
     );
     assert.equal(res.ok, false);
     assert.ok(res.errors.some((e) => e.includes('Corrupted v4 Garden state')));
   }
 
   // Meanwhile, a legacy v3 workspace with no garden field still migrates cleanly and receives starter Garden
-  const v3NoGarden = migrateAndSanitizeState({ version: 3, habits: [] }, createInitialUniverseState);
+  const v3NoGarden = migrateAndSanitizeState({ version: 3, habits: [] }, createCleanUniverseState);
   assert.equal(v3NoGarden.ok, true);
   assert.equal(v3NoGarden.state?.garden.coins, 75);
 });

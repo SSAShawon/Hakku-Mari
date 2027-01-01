@@ -492,6 +492,33 @@ export function calculateMonthlyAnalytics(
 // Structured Achievements Evaluation (Idempotent, unlock once only)
 // ---------------------------------------------------------------------------
 
+export const LEGACY_BASELINE_MARKER = 'legacy-baseline' as const;
+
+export function getActivityTargetMinutesForDate(
+  activity: Pick<ActivityTarget, 'dailyTargetMinutes' | 'targetHistory'>,
+  dateKey: string
+): number {
+  const history = (activity.targetHistory ?? [])
+    .filter((entry) => entry && entry.effectiveFrom && entry.effectiveFrom <= dateKey && entry.dailyTargetMinutes >= 1)
+    .slice()
+    .sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom));
+  if (history.length > 0) {
+    return Math.max(1, Math.round(history[history.length - 1].dailyTargetMinutes));
+  }
+  const allHistory = (activity.targetHistory ?? [])
+    .filter((entry) => entry && entry.effectiveFrom && entry.dailyTargetMinutes >= 1)
+    .slice()
+    .sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom));
+  if (allHistory.length > 0) {
+    return Math.max(1, Math.round(allHistory[0].dailyTargetMinutes));
+  }
+  return Math.max(1, Math.round(activity.dailyTargetMinutes));
+}
+
+export function isPermanentProfileRewardKey(key: string): boolean {
+  return key.startsWith('ach-') || key.startsWith('act-xp-') || key.startsWith('daily-champ-xp-');
+}
+
 export interface AchievementEvaluation {
   id: string;
   title: string;
@@ -504,7 +531,10 @@ export interface AchievementEvaluation {
   met: boolean;
 }
 
-export function evaluateAchievements(state: UniverseState): AchievementEvaluation[] {
+export function evaluateAchievements(
+  state: UniverseState,
+  todayKey: string = getLocalDateKey()
+): AchievementEvaluation[] {
   const activeHabits = state.habits.filter((h) => !h.archived);
   const completedHabitEvents = activeHabits.reduce((sum, h) => {
     return (
@@ -518,22 +548,23 @@ export function evaluateAchievements(state: UniverseState): AchievementEvaluatio
     0
   );
 
+  const pastFocusSessions = state.focusSessions.filter((s) => s.date <= todayKey);
   const totalFocusMinutes = Math.round(
-    state.focusSessions.reduce((sum, s) => sum + Math.max(0, s.focusedSeconds), 0) / 60
+    pastFocusSessions.reduce((sum, s) => sum + Math.max(0, s.focusedSeconds), 0) / 60
   );
-  const focusCount = state.focusSessions.length;
+  const focusCount = pastFocusSessions.length;
 
-  const hydrationGoalDays = Object.values(state.waterLogs).filter(
-    (w) => w.glasses >= w.goalGlasses
+  const hydrationGoalDays = Object.entries(state.waterLogs).filter(
+    ([dateKey, w]) => dateKey <= todayKey && w.glasses >= w.goalGlasses
   ).length;
-  const sleepCount = state.sleepLogs.length;
+  const sleepCount = state.sleepLogs.filter((s) => s.date <= todayKey).length;
 
   const pagesRead = state.learning.books.reduce((sum, b) => sum + Math.max(0, b.pagesRead), 0);
 
   const reflectionDates = new Set<string>([
-    ...state.journalEntries.map((j) => j.date),
+    ...state.journalEntries.filter((j) => j.date <= todayKey).map((j) => j.date),
     ...Object.values(state.diaryPages ?? {})
-      .filter((d) => d.content.trim().length > 0)
+      .filter((d) => d.date <= todayKey && d.content.trim().length > 0)
       .map((d) => d.date),
   ]);
   const journalDays = reflectionDates.size;
@@ -550,17 +581,117 @@ export function evaluateAchievements(state: UniverseState): AchievementEvaluatio
   const uniqueActiveDays = new Set<string>();
   for (const h of activeHabits) {
     for (const [dk, val] of Object.entries(h.history)) {
-      if (val >= h.target) uniqueActiveDays.add(dk);
+      if (dk <= todayKey && val >= h.target) uniqueActiveDays.add(dk);
     }
   }
-  for (const s of state.focusSessions) uniqueActiveDays.add(s.date);
+  for (const s of pastFocusSessions) uniqueActiveDays.add(s.date);
   for (const d of reflectionDates) uniqueActiveDays.add(d);
   for (const [dk, log] of Object.entries(state.namajLogs ?? {})) {
-    if (getNamajDayCount(log) > 0) uniqueActiveDays.add(dk);
+    if (dk <= todayKey && getNamajDayCount(log) > 0) uniqueActiveDays.add(dk);
   }
-  for (const ml of state.manualActivityLogs ?? []) uniqueActiveDays.add(ml.date);
+  for (const ml of state.manualActivityLogs ?? []) {
+    if (ml.date <= todayKey) uniqueActiveDays.add(ml.date);
+  }
 
-  const totalPrayers = getTotalCompletedPrayers(state.namajLogs ?? {});
+  const totalPrayers = getTotalCompletedPrayers(state.namajLogs ?? {}, todayKey);
+  const fullNamajDays = getNamajFullDaysCount(state.namajLogs ?? {}, todayKey);
+  const completedDaysMap = getCompletedTargetDaysByActivity(state, todayKey);
+  const dailyStatus = evaluateDailyCompletionStatus(state, todayKey);
+
+  // Daily achievements are permanent: detect any historical qualifying day on or before today.
+  const dailyCandidateDates = new Set<string>([todayKey]);
+  for (const s of state.focusSessions) {
+    if (s.activityId && s.date <= todayKey) dailyCandidateDates.add(s.date);
+  }
+  for (const ml of state.manualActivityLogs ?? []) {
+    if (ml.date <= todayKey) dailyCandidateDates.add(ml.date);
+  }
+  for (const dk of Object.keys(state.namajLogs ?? {})) {
+    if (dk <= todayKey) dailyCandidateDates.add(dk);
+  }
+  for (const d of reflectionDates) dailyCandidateDates.add(d);
+  for (const t of state.tasks) {
+    if (t.completed && t.date <= todayKey) dailyCandidateDates.add(t.date);
+  }
+  let hasEverDailyChampion = false;
+  let hasEverPerfectDay = false;
+  let hasEverGoldenDay = false;
+  for (const dk of dailyCandidateDates) {
+    const status = evaluateDailyCompletionStatus(state, dk);
+    if (status.isDailyChampion) hasEverDailyChampion = true;
+    if (status.isPerfectDay) hasEverPerfectDay = true;
+    if (status.isGoldenDay) hasEverGoldenDay = true;
+  }
+
+  const activityBadgeEvals: AchievementEvaluation[] = ACTIVITY_BADGE_DEFINITIONS.flatMap((group) => {
+    const completedDays = completedDaysMap.get(group.activityId) ?? 0;
+    return group.tiers.map((tier) => ({
+      id: tier.id,
+      title: `${group.label}: ${tier.title}`,
+      description: `Reach your ${group.label} daily target on ${tier.daysRequired} days.`,
+      category: 'Focus' as AchievementCategory,
+      icon: tier.icon,
+      xpBonus: tier.xpBonus,
+      current: Math.min(tier.daysRequired, completedDays),
+      target: tier.daysRequired,
+      met: completedDays >= tier.daysRequired,
+    }));
+  });
+
+  const namajFullDayEvals: AchievementEvaluation[] = NAMAJ_FULL_DAY_MILESTONES.map((ms) => ({
+    id: ms.id,
+    title: ms.title,
+    description: `Complete all 5 daily prayers on ${ms.daysRequired} full days.`,
+    category: 'Consistency' as AchievementCategory,
+    icon: ms.icon,
+    xpBonus: ms.xpBonus,
+    current: Math.min(ms.daysRequired, fullNamajDays),
+    target: ms.daysRequired,
+    met: fullNamajDays >= ms.daysRequired,
+  }));
+
+  const dailyAchievementEvals: AchievementEvaluation[] = [
+    {
+      id: 'ach-daily-champion',
+      title: 'Daily Champion',
+      description: 'Complete all active default daily activity targets on the same day.',
+      category: 'Focus',
+      icon: 'sun',
+      // Daily Champion badge itself grants no one-time XP; its +30 XP / +20 Coins are daily once-per-date rewards.
+      xpBonus: 0,
+      current: hasEverDailyChampion ? dailyStatus.activitiesTotal : dailyStatus.activitiesDone,
+      target: dailyStatus.activitiesTotal,
+      met: hasEverDailyChampion,
+    },
+    {
+      id: 'ach-perfect-day',
+      title: 'Perfect Day',
+      description: 'Complete all active default daily activities and all 5 Namaj prayers in one day.',
+      category: 'Consistency',
+      icon: 'sparkles',
+      xpBonus: 75,
+      current: hasEverPerfectDay
+        ? dailyStatus.activitiesTotal + 5
+        : dailyStatus.activitiesDone + dailyStatus.prayersDone,
+      target: dailyStatus.activitiesTotal + 5,
+      met: hasEverPerfectDay,
+    },
+    {
+      id: 'ach-golden-day',
+      title: 'Golden Day',
+      description: 'Achieve a Perfect Day plus a Journal/Diary reflection or completed Planner task on the same local date.',
+      category: 'Consistency',
+      icon: 'heart',
+      xpBonus: 100,
+      current: hasEverGoldenDay
+        ? dailyStatus.activitiesTotal + 6
+        : dailyStatus.activitiesDone +
+          dailyStatus.prayersDone +
+          (dailyStatus.hasReflectionOrTask ? 1 : 0),
+      target: dailyStatus.activitiesTotal + 6,
+      met: hasEverGoldenDay,
+    },
+  ];
 
   return [
     {
@@ -739,6 +870,9 @@ export function evaluateAchievements(state: UniverseState): AchievementEvaluatio
       target: 1000,
       met: totalPrayers >= 1000,
     },
+    ...activityBadgeEvals,
+    ...namajFullDayEvals,
+    ...dailyAchievementEvals,
   ];
 }
 
@@ -750,17 +884,28 @@ export function reconcileAchievements(
   state: UniverseState,
   todayKey: string = getLocalDateKey()
 ): { state: UniverseState; newlyUnlocked: Achievement[] } {
-  const evals = evaluateAchievements(state);
+  const evals = evaluateAchievements(state, todayKey);
   const existingById = new Map(state.forest.achievements.map((a) => [a.id, a]));
   const rewardedKeys = new Set(state.forest.rewardHistory.map((r) => r.sourceKey));
+  const claimedXpKeys: Record<string, string> = { ...(state.forest.claimedXpKeys ?? {}) };
+  const nowIso = new Date().toISOString();
 
   const newlyUnlocked: Achievement[] = [];
   let xpToAdd = 0;
+  let claimsChanged = false;
   const newRewards = [...state.forest.rewardHistory];
+
+  const ensureClaim = (sourceKey: string) => {
+    if (!claimedXpKeys[sourceKey]) {
+      claimedXpKeys[sourceKey] = nowIso;
+      claimsChanged = true;
+    }
+  };
 
   const nextAchievements: Achievement[] = evals.map((ev) => {
     const prev = existingById.get(ev.id);
     if (prev?.unlocked) {
+      ensureClaim(`ach-${ev.id}`);
       return {
         ...prev,
         title: ev.title,
@@ -784,16 +929,23 @@ export function reconcileAchievements(
       };
       newlyUnlocked.push(unlocked);
       const sourceKey = `ach-${ev.id}`;
-      if (!rewardedKeys.has(sourceKey)) {
+      const alreadyClaimed = Boolean(claimedXpKeys[sourceKey] || rewardedKeys.has(sourceKey));
+      if (!alreadyClaimed) {
+        claimedXpKeys[sourceKey] = nowIso;
+        claimsChanged = true;
         rewardedKeys.add(sourceKey);
-        xpToAdd += ev.xpBonus;
-        newRewards.unshift({
-          id: `rew-ach-${ev.id}`,
-          date: todayKey,
-          sourceKey,
-          label: `Achievement unlocked: ${ev.title}`,
-          xp: ev.xpBonus,
-        });
+        if (ev.xpBonus > 0) {
+          xpToAdd += ev.xpBonus;
+          newRewards.unshift({
+            id: `rew-ach-${ev.id}`,
+            date: todayKey,
+            sourceKey,
+            label: `Achievement unlocked: ${ev.title}`,
+            xp: ev.xpBonus,
+          });
+        }
+      } else {
+        ensureClaim(sourceKey);
       }
       return unlocked;
     }
@@ -811,14 +963,15 @@ export function reconcileAchievements(
 
   if (
     newlyUnlocked.length === 0 &&
+    !claimsChanged &&
     nextAchievements.length === state.forest.achievements.length &&
     nextAchievements.every((a, i) => a.id === state.forest.achievements[i]?.id && a.category === state.forest.achievements[i]?.category)
   ) {
     return { state, newlyUnlocked: [] };
   }
 
-  const permanentRewards = newRewards.filter((r) => r.sourceKey.startsWith('ach-'));
-  const otherRewards = newRewards.filter((r) => !r.sourceKey.startsWith('ach-')).slice(0, 500);
+  const permanentRewards = newRewards.filter((r) => isPermanentProfileRewardKey(r.sourceKey));
+  const otherRewards = newRewards.filter((r) => !isPermanentProfileRewardKey(r.sourceKey)).slice(0, 500);
 
   return {
     newlyUnlocked,
@@ -828,6 +981,7 @@ export function reconcileAchievements(
         ...state.forest,
         xp: state.forest.xp + xpToAdd,
         achievements: nextAchievements,
+        claimedXpKeys,
         rewardHistory: [...permanentRewards, ...otherRewards],
       },
     },
@@ -857,9 +1011,13 @@ export function getNamajDayCount(log?: NamajDayLog): number {
   return PRAYER_ORDER.reduce((sum, prayer) => sum + (log.prayers[prayer] ? 1 : 0), 0);
 }
 
-export function getTotalCompletedPrayers(namajLogs: Record<string, NamajDayLog>): number {
+export function getTotalCompletedPrayers(
+  namajLogs: Record<string, NamajDayLog>,
+  todayKey: string = getLocalDateKey()
+): number {
   let total = 0;
-  for (const log of Object.values(namajLogs)) {
+  for (const [dateKey, log] of Object.entries(namajLogs)) {
+    if (dateKey > todayKey) continue;
     total += getNamajDayCount(log);
   }
   return total;
@@ -1039,7 +1197,7 @@ export function calculateDailyActivityProgress(
 
   return filtered.map((activity) => {
     const mins = getActivityMinutesForDate(state, activity.id, dateKey);
-    const targetMinutes = Math.max(1, activity.dailyTargetMinutes);
+    const targetMinutes = getActivityTargetMinutesForDate(activity, dateKey);
     return {
       activity,
       ...mins,
@@ -1131,9 +1289,10 @@ export function calculateActivityPeriodAnalytics(
     dailyManualMin[ml.date] = (dailyManualMin[ml.date] ?? 0) + mins;
   }
 
-  const dailyTargetSum = targets
-    .filter((a) => a.enabled && !a.archived)
-    .reduce((sum, a) => sum + Math.max(1, a.dailyTargetMinutes), 0);
+  const getDailyTargetSum = (dk: string): number =>
+    targets
+      .filter((a) => a.enabled && !a.archived)
+      .reduce((sum, a) => sum + getActivityTargetMinutesForDate(a, dk), 0);
 
   let totalTimerMinutes = 0;
   let totalManualMinutes = 0;
@@ -1147,6 +1306,7 @@ export function calculateActivityPeriodAnalytics(
     let actTimerSec = 0;
     let actManualMin = 0;
     let daysMetTarget = 0;
+    let periodTargetMinutes = 0;
 
     for (const dk of dateKeys) {
       const ds = byTimer?.get(dk) ?? 0;
@@ -1155,7 +1315,8 @@ export function calculateActivityPeriodAnalytics(
       actManualMin += dm;
       if (def && !def.archived && dk <= todayKey) {
         const dayTotal = Math.round(ds / 60) + dm;
-        if (dayTotal >= Math.max(1, def.dailyTargetMinutes)) daysMetTarget += 1;
+        if (dayTotal >= getActivityTargetMinutesForDate(def, dk)) daysMetTarget += 1;
+        if (def.enabled) periodTargetMinutes += getActivityTargetMinutesForDate(def, dk);
       }
     }
 
@@ -1170,7 +1331,6 @@ export function calculateActivityPeriodAnalytics(
 
     const dailyTarget = def ? Math.max(1, def.dailyTargetMinutes) : 0;
     const eligibleDays = def && def.enabled && !def.archived ? elapsedCount : 0;
-    const periodTargetMinutes = eligibleDays * dailyTarget;
 
     items.push({
       activityId,
@@ -1202,12 +1362,12 @@ export function calculateActivityPeriodAnalytics(
       timerMinutes: tMin,
       manualMinutes: mMin,
       totalMinutes: tMin + mMin,
-      targetMinutes: dailyTargetSum,
+      targetMinutes: getDailyTargetSum(dk),
     };
   });
 
   const totalMinutes = totalTimerMinutes + totalManualMinutes;
-  const totalTargetMinutes = elapsedCount * dailyTargetSum;
+  const totalTargetMinutes = elapsedKeys.reduce((sum, dk) => sum + getDailyTargetSum(dk), 0);
 
   return {
     totalTimerMinutes,
@@ -1219,4 +1379,454 @@ export function calculateActivityPeriodAnalytics(
     items,
     dailyTrend,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Activity Profile XP, Activity Badges, Namaj Full-Day Badges & Daily Bonuses
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_ACTIVITY_PROFILE_XP: Record<string, number> = {
+  'act-english': 20,
+  'act-academic': 35,
+  'act-programming': 40,
+  'act-walking': 20,
+  'act-workout': 15,
+};
+
+export const DAILY_CHAMPION_XP_BONUS = 30;
+export const DAILY_CHAMPION_COIN_BONUS = 20;
+
+export const DEFAULT_FIVE_ACTIVITY_IDS = [
+  'act-english',
+  'act-academic',
+  'act-programming',
+  'act-walking',
+  'act-workout',
+] as const;
+
+export function getActivityProfileXpReward(activity: { id: string; dailyTargetMinutes: number }): number {
+  const preset = DEFAULT_ACTIVITY_PROFILE_XP[activity.id];
+  if (preset !== undefined) return preset;
+  return Math.max(10, Math.min(50, Math.round(activity.dailyTargetMinutes / 3)));
+}
+
+export interface ActivityBadgeTier {
+  id: string;
+  tier: 1 | 2 | 3 | 4;
+  title: string;
+  daysRequired: number;
+  xpBonus: number;
+  icon: Achievement['icon'];
+}
+
+export interface ActivityBadgeGroup {
+  activityId: string;
+  label: string;
+  tiers: readonly ActivityBadgeTier[];
+}
+
+export const ACTIVITY_BADGE_DEFINITIONS: readonly ActivityBadgeGroup[] = [
+  {
+    activityId: 'act-english',
+    label: 'English',
+    tiers: [
+      { id: 'ach-act-english-1', tier: 1, title: 'Beginner', daysRequired: 3, xpBonus: 30, icon: 'book' },
+      { id: 'ach-act-english-2', tier: 2, title: 'Fluent Path', daysRequired: 14, xpBonus: 75, icon: 'sparkles' },
+      { id: 'ach-act-english-3', tier: 3, title: 'Wordsmith', daysRequired: 30, xpBonus: 140, icon: 'compass' },
+      { id: 'ach-act-english-4', tier: 4, title: 'Master', daysRequired: 90, xpBonus: 250, icon: 'sun' },
+    ],
+  },
+  {
+    activityId: 'act-academic',
+    label: 'Academic Study',
+    tiers: [
+      { id: 'ach-act-academic-1', tier: 1, title: 'Learner', daysRequired: 3, xpBonus: 35, icon: 'book' },
+      { id: 'ach-act-academic-2', tier: 2, title: 'Scholar', daysRequired: 14, xpBonus: 85, icon: 'compass' },
+      { id: 'ach-act-academic-3', tier: 3, title: 'Academic Star', daysRequired: 30, xpBonus: 160, icon: 'sparkles' },
+      { id: 'ach-act-academic-4', tier: 4, title: 'Grand Scholar', daysRequired: 90, xpBonus: 300, icon: 'sun' },
+    ],
+  },
+  {
+    activityId: 'act-programming',
+    label: 'Programming',
+    tiers: [
+      { id: 'ach-act-programming-1', tier: 1, title: 'Coder', daysRequired: 3, xpBonus: 40, icon: 'compass' },
+      { id: 'ach-act-programming-2', tier: 2, title: 'Builder', daysRequired: 14, xpBonus: 95, icon: 'sprout' },
+      { id: 'ach-act-programming-3', tier: 3, title: 'Developer', daysRequired: 30, xpBonus: 180, icon: 'sparkles' },
+      { id: 'ach-act-programming-4', tier: 4, title: 'Code Master', daysRequired: 90, xpBonus: 320, icon: 'sun' },
+    ],
+  },
+  {
+    activityId: 'act-walking',
+    label: 'Walking',
+    tiers: [
+      { id: 'ach-act-walking-1', tier: 1, title: 'Walker', daysRequired: 3, xpBonus: 30, icon: 'sprout' },
+      { id: 'ach-act-walking-2', tier: 2, title: 'Explorer', daysRequired: 14, xpBonus: 75, icon: 'compass' },
+      { id: 'ach-act-walking-3', tier: 3, title: 'Trailblazer', daysRequired: 30, xpBonus: 140, icon: 'sun' },
+      { id: 'ach-act-walking-4', tier: 4, title: 'Marathon Spirit', daysRequired: 90, xpBonus: 260, icon: 'sparkles' },
+    ],
+  },
+  {
+    activityId: 'act-workout',
+    label: 'Workout',
+    tiers: [
+      { id: 'ach-act-workout-1', tier: 1, title: 'Starter', daysRequired: 3, xpBonus: 30, icon: 'sprout' },
+      { id: 'ach-act-workout-2', tier: 2, title: 'Stronger', daysRequired: 14, xpBonus: 75, icon: 'sun' },
+      { id: 'ach-act-workout-3', tier: 3, title: 'Athlete', daysRequired: 30, xpBonus: 140, icon: 'compass' },
+      { id: 'ach-act-workout-4', tier: 4, title: 'Iron Spirit', daysRequired: 90, xpBonus: 260, icon: 'heart' },
+    ],
+  },
+];
+
+export const NAMAJ_FULL_DAY_MILESTONES: readonly {
+  id: string;
+  daysRequired: number;
+  title: string;
+  xpBonus: number;
+  icon: Achievement['icon'];
+}[] = [
+  { id: 'ach-namaj-days-7', daysRequired: 7, title: 'Consistent Heart', xpBonus: 60, icon: 'moon' },
+  { id: 'ach-namaj-days-30', daysRequired: 30, title: 'Steady Soul', xpBonus: 120, icon: 'sparkles' },
+  { id: 'ach-namaj-days-50', daysRequired: 50, title: 'Faithful Routine', xpBonus: 180, icon: 'sun' },
+  { id: 'ach-namaj-days-100', daysRequired: 100, title: 'Devoted Journey', xpBonus: 250, icon: 'compass' },
+  { id: 'ach-namaj-days-250', daysRequired: 250, title: 'Lasting Commitment', xpBonus: 400, icon: 'heart' },
+  { id: 'ach-namaj-days-500', daysRequired: 500, title: 'Timeless Dedication', xpBonus: 600, icon: 'sparkles' },
+];
+
+export function getNamajFullDaysCount(
+  namajLogs: Record<string, NamajDayLog>,
+  todayKey: string = getLocalDateKey()
+): number {
+  let count = 0;
+  for (const [dateKey, log] of Object.entries(namajLogs)) {
+    if (dateKey > todayKey) continue;
+    if (getNamajDayCount(log) === 5) count += 1;
+  }
+  return count;
+}
+
+/**
+ * Counts verified completed target-days per activity from actual Focus Sessions + Manual Logs.
+ * - Aggregates focused seconds per activity/date before rounding to minutes.
+ * - Uses effective-dated target history for each calendar date.
+ * - Excludes future-dated activity and never rewrites historical logs.
+ */
+export function getCompletedTargetDaysByActivity(
+  state: Pick<UniverseState, 'activityTargets' | 'focusSessions' | 'manualActivityLogs'>,
+  todayKey: string = getLocalDateKey()
+): Map<string, number> {
+  const targetById = new Map((state.activityTargets ?? []).map((a) => [a.id, a]));
+  const secondsByActDate = new Map<string, Map<string, number>>();
+  const manualByActDate = new Map<string, Map<string, number>>();
+
+  const add = (
+    store: Map<string, Map<string, number>>,
+    actId: string,
+    dk: string,
+    value: number
+  ) => {
+    if (!actId || !dk || value <= 0 || dk > todayKey) return;
+    let map = store.get(actId);
+    if (!map) {
+      map = new Map();
+      store.set(actId, map);
+    }
+    map.set(dk, (map.get(dk) ?? 0) + value);
+  };
+
+  for (const s of state.focusSessions) {
+    if (s.activityId) {
+      add(secondsByActDate, s.activityId, s.date, Math.max(0, s.focusedSeconds));
+    }
+  }
+  for (const ml of state.manualActivityLogs ?? []) {
+    add(manualByActDate, ml.activityId, ml.date, Math.max(0, Math.floor(ml.durationMinutes)));
+  }
+
+  const completedDays = new Map<string, number>();
+  for (const [actId, act] of targetById.entries()) {
+    const secondsMap = secondsByActDate.get(actId);
+    const manualMap = manualByActDate.get(actId);
+    const dateKeys = new Set<string>([
+      ...(secondsMap ? secondsMap.keys() : []),
+      ...(manualMap ? manualMap.keys() : []),
+    ]);
+    let days = 0;
+    for (const dk of dateKeys) {
+      const mins =
+        Math.round((secondsMap?.get(dk) ?? 0) / 60) + (manualMap?.get(dk) ?? 0);
+      const target = getActivityTargetMinutesForDate(act, dk);
+      if (target > 0 && mins >= target) days += 1;
+    }
+    completedDays.set(actId, days);
+  }
+  return completedDays;
+}
+
+export function getActivityBadgeProgress(
+  state: Pick<UniverseState, 'activityTargets' | 'focusSessions' | 'manualActivityLogs' | 'forest'>,
+  activityId: string
+): {
+  completedDays: number;
+  currentTier: ActivityBadgeTier | null;
+  nextTier: ActivityBadgeTier | null;
+  progressPercent: number;
+} {
+  const group = ACTIVITY_BADGE_DEFINITIONS.find((g) => g.activityId === activityId);
+  if (!group) {
+    return { completedDays: 0, currentTier: null, nextTier: null, progressPercent: 0 };
+  }
+  const completedDays = getCompletedTargetDaysByActivity(state).get(activityId) ?? 0;
+  const unlockedSet = new Set(
+    state.forest.achievements.filter((a) => a.unlocked).map((a) => a.id)
+  );
+
+  let currentTier: ActivityBadgeTier | null = null;
+  let nextTier: ActivityBadgeTier | null = null;
+  for (const tier of group.tiers) {
+    if (unlockedSet.has(tier.id) || completedDays >= tier.daysRequired) {
+      currentTier = tier;
+    } else if (!nextTier) {
+      nextTier = tier;
+    }
+  }
+  const progressPercent = nextTier
+    ? Math.min(100, Math.round((completedDays / nextTier.daysRequired) * 100))
+    : 100;
+  return { completedDays, currentTier, nextTier, progressPercent };
+}
+
+export function evaluateDailyCompletionStatus(
+  state: Pick<
+    UniverseState,
+    'activityTargets' | 'focusSessions' | 'manualActivityLogs' | 'namajLogs' | 'journalEntries' | 'diaryPages' | 'tasks'
+  >,
+  dateKey: string
+): {
+  activitiesDone: number;
+  activitiesTotal: number;
+  prayersDone: number;
+  hasReflectionOrTask: boolean;
+  isDailyChampion: boolean;
+  isPerfectDay: boolean;
+  isGoldenDay: boolean;
+} {
+  // Consistent documented rule: only enabled, non-archived default commitments count.
+  // Disabling/archiving a default excuses it instead of making Daily Champion/Perfect Day impossible.
+  // Custom activities never count toward these daily milestones.
+  const activeDefaults = DEFAULT_FIVE_ACTIVITY_IDS.map((id) =>
+    (state.activityTargets ?? []).find((a) => a.id === id)
+  ).filter((a): a is NonNullable<typeof a> => Boolean(a && !a.archived && a.enabled));
+
+  let activitiesDone = 0;
+  for (const act of activeDefaults) {
+    const mins = getActivityMinutesForDate(state, act.id, dateKey);
+    if (mins.totalMinutes >= getActivityTargetMinutesForDate(act, dateKey)) activitiesDone += 1;
+  }
+  const activitiesTotal = activeDefaults.length;
+  const prayersDone = getNamajDayCount((state.namajLogs ?? {})[dateKey]);
+
+  const hasJournal =
+    state.journalEntries.some((j) => j.date === dateKey) ||
+    Boolean(state.diaryPages?.[dateKey]?.content.trim());
+  const hasCompletedTask = state.tasks.some((t) => t.date === dateKey && t.completed);
+  const hasReflectionOrTask = hasJournal || hasCompletedTask;
+
+  const isDailyChampion = activitiesTotal > 0 && activitiesDone === activitiesTotal;
+  const isPerfectDay = isDailyChampion && prayersDone === 5;
+  const isGoldenDay = isPerfectDay && hasReflectionOrTask;
+
+  return {
+    activitiesDone,
+    activitiesTotal,
+    prayersDone,
+    hasReflectionOrTask,
+    isDailyChampion,
+    isPerfectDay,
+    isGoldenDay,
+  };
+}
+
+/**
+ * Collects all local dates that may hold activity reward state (logs, durable keys, reward history).
+ * Shared by Profile XP and Garden Coin reconciliation so historical corrections always settle.
+ */
+export function collectActivityRewardCandidateDates(
+  state: Pick<UniverseState, 'focusSessions' | 'manualActivityLogs' | 'forest' | 'garden'>
+): string[] {
+  const dates = new Set<string>();
+  const addFromKey = (key: string) => {
+    const match = /-(\d{4}-\d{2}-\d{2})$/.exec(key);
+    if (match) dates.add(match[1]);
+  };
+  for (const s of state.focusSessions) {
+    if (s.date) dates.add(s.date);
+  }
+  for (const ml of state.manualActivityLogs ?? []) {
+    if (ml.date) dates.add(ml.date);
+  }
+  for (const reward of state.forest.rewardHistory) {
+    if (reward.sourceKey.startsWith('act-xp-') || reward.sourceKey.startsWith('daily-champ-xp-')) {
+      addFromKey(reward.sourceKey);
+    }
+  }
+  for (const key of Object.keys(state.forest.claimedXpKeys ?? {})) {
+    if (key.startsWith('act-xp-') || key.startsWith('daily-champ-xp-')) {
+      addFromKey(key);
+    }
+  }
+  for (const key of Object.keys(state.garden?.claimedRewardKeys ?? {})) {
+    if (key.startsWith('coin-act-') || key.startsWith('coin-daily-champ-')) {
+      addFromKey(key);
+    }
+  }
+  return Array.from(dates).sort();
+}
+
+/**
+ * Idempotently grants & reconciles Profile XP for completed daily Activity Targets
+ * and the Daily Champion Profile XP bonus (+30 XP) for one calendar date.
+ * - Never touches Garden XP (`state.garden.xp`).
+ * - Uses effective-dated targets, durable `claimedXpKeys`, and future-date guards.
+ * - Refunds exact XP if a Focus Session/manual log is deleted or target is corrected upward.
+ * - Respects `legacy-baseline` suppression markers seeded by schema migration.
+ */
+export function reconcileActivityProfileXp(
+  state: UniverseState,
+  dateKey: string = getLocalDateKey(),
+  todayKey: string = getLocalDateKey()
+): { state: UniverseState; xpDelta: number } {
+  if (dateKey > todayKey) {
+    return { state, xpDelta: 0 };
+  }
+
+  let nextXp = state.forest.xp;
+  let nextHistory = [...state.forest.rewardHistory];
+  const nextClaimedKeys: Record<string, string> = { ...(state.forest.claimedXpKeys ?? {}) };
+  const nowIso = new Date().toISOString();
+  const existingByKey = new Map(nextHistory.map((r) => [r.sourceKey, r]));
+  let historyChanged = false;
+  let claimsChanged = false;
+
+  const addReward = (sourceKey: string, label: string, xp: number) => {
+    nextXp += xp;
+    const reward = {
+      id: `rew-${sourceKey}`,
+      date: dateKey,
+      sourceKey,
+      label,
+      xp,
+    };
+    nextHistory.unshift(reward);
+    existingByKey.set(sourceKey, reward);
+    nextClaimedKeys[sourceKey] = nowIso;
+    historyChanged = true;
+    claimsChanged = true;
+  };
+
+  const refundReward = (sourceKey: string) => {
+    const existing = existingByKey.get(sourceKey);
+    if (!existing) return;
+    nextXp = Math.max(0, nextXp - existing.xp);
+    nextHistory = nextHistory.filter((r) => r.sourceKey !== sourceKey);
+    existingByKey.delete(sourceKey);
+    historyChanged = true;
+    if (nextClaimedKeys[sourceKey] && nextClaimedKeys[sourceKey] !== LEGACY_BASELINE_MARKER) {
+      delete nextClaimedKeys[sourceKey];
+      claimsChanged = true;
+    }
+  };
+
+  for (const act of state.activityTargets ?? []) {
+    const sourceKey = `act-xp-${act.id}-${dateKey}`;
+    const rawClaim = nextClaimedKeys[sourceKey];
+    if (rawClaim === LEGACY_BASELINE_MARKER) continue;
+
+    const existingReward = existingByKey.get(sourceKey);
+    const hasClaim = Boolean(rawClaim || existingReward);
+    const eligible = !act.archived && act.enabled;
+    const targetMinutes = getActivityTargetMinutesForDate(act, dateKey);
+    const mins = getActivityMinutesForDate(state, act.id, dateKey);
+    const met = eligible && mins.totalMinutes >= targetMinutes;
+
+    if (met) {
+      if (!hasClaim) {
+        addReward(
+          sourceKey,
+          `Daily target reached: ${act.name}`,
+          getActivityProfileXpReward(act)
+        );
+      } else if (!rawClaim) {
+        nextClaimedKeys[sourceKey] = nowIso;
+        claimsChanged = true;
+      }
+    } else if (existingReward) {
+      refundReward(sourceKey);
+    }
+  }
+
+  const champKey = `daily-champ-xp-${dateKey}`;
+  const rawChampClaim = nextClaimedKeys[champKey];
+  if (rawChampClaim !== LEGACY_BASELINE_MARKER) {
+    const existingChamp = existingByKey.get(champKey);
+    const hasChampClaim = Boolean(rawChampClaim || existingChamp);
+    const dailyStatus = evaluateDailyCompletionStatus(state, dateKey);
+
+    if (dailyStatus.isDailyChampion) {
+      if (!hasChampClaim) {
+        addReward(
+          champKey,
+          'Daily Champion bonus (active default targets)',
+          DAILY_CHAMPION_XP_BONUS
+        );
+      } else if (!rawChampClaim) {
+        nextClaimedKeys[champKey] = nowIso;
+        claimsChanged = true;
+      }
+    } else if (existingChamp) {
+      refundReward(champKey);
+    }
+  }
+
+  if (!historyChanged && !claimsChanged && nextXp === state.forest.xp) {
+    return { state, xpDelta: 0 };
+  }
+
+  const permanent = nextHistory.filter((r) => isPermanentProfileRewardKey(r.sourceKey));
+  const other = nextHistory
+    .filter((r) => !isPermanentProfileRewardKey(r.sourceKey))
+    .slice(0, 500);
+
+  return {
+    xpDelta: nextXp - state.forest.xp,
+    state: {
+      ...state,
+      forest: {
+        ...state.forest,
+        xp: nextXp,
+        claimedXpKeys: nextClaimedKeys,
+        rewardHistory: [...permanent, ...other],
+      },
+    },
+  };
+}
+
+/**
+ * Reconciles Profile XP for every candidate date on or before today (historical corrections included).
+ */
+export function reconcileAllActivityProfileXp(
+  state: UniverseState,
+  todayKey: string = getLocalDateKey()
+): { state: UniverseState; xpDelta: number } {
+  const candidateDates = collectActivityRewardCandidateDates(state).filter((dk) => dk <= todayKey);
+  let current = state;
+  let totalDelta = 0;
+  for (const dk of candidateDates) {
+    const res = reconcileActivityProfileXp(current, dk, todayKey);
+    if (res.state !== current) {
+      current = res.state;
+      totalDelta += res.xpDelta;
+    }
+  }
+  return { state: current, xpDelta: totalDelta };
 }

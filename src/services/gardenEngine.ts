@@ -22,7 +22,13 @@ import {
   TILE_HEIGHT,
   TILE_WIDTH,
 } from './gardenCatalog';
-import { getActivityMinutesForDate } from './metrics';
+import {
+  DAILY_CHAMPION_COIN_BONUS,
+  LEGACY_BASELINE_MARKER,
+  evaluateDailyCompletionStatus,
+  getActivityMinutesForDate,
+  getActivityTargetMinutesForDate,
+} from './metrics';
 import { getLocalDateKey, getOffsetDateKey } from './calculations';
 
 // ---------------------------------------------------------------------------
@@ -236,11 +242,18 @@ export interface ActivityCoinClaimResult {
  * - Namaj Tracker is strictly ignored
  */
 export function claimEligibleActivityCoins(
-  state: Pick<UniverseState, 'garden' | 'activityTargets' | 'focusSessions' | 'manualActivityLogs'>,
+  state: Pick<
+    UniverseState,
+    'garden' | 'activityTargets' | 'focusSessions' | 'manualActivityLogs' | 'namajLogs' | 'journalEntries' | 'diaryPages' | 'tasks'
+  >,
   dateKey: string,
-  nowIso: string = new Date().toISOString()
+  nowIso: string = new Date().toISOString(),
+  todayKey: string = getLocalDateKey()
 ): ActivityCoinClaimResult {
   let garden = state.garden;
+  if (dateKey > todayKey) {
+    return { garden, claimedCount: 0, coinsAwarded: 0, blockedByCap: [] };
+  }
   let earnedToday = getEarnedActivityCoinsForDate(garden, dateKey);
   let claimedCount = 0;
   let coinsAwarded = 0;
@@ -260,7 +273,7 @@ export function claimEligibleActivityCoins(
     if (nextClaimedKeys[claimKey]) continue;
 
     const mins = getActivityMinutesForDate(state, activity.id, dateKey);
-    if (mins.totalMinutes < activity.dailyTargetMinutes) continue;
+    if (mins.totalMinutes < getActivityTargetMinutesForDate(activity, dateKey)) continue;
 
     const reward = getActivityCoinReward(activity);
     const remainingCap = Math.max(0, DAILY_GARDEN_COIN_CAP - earnedToday);
@@ -293,6 +306,42 @@ export function claimEligibleActivityCoins(
       labelSnapshot: `${activity.name} daily target reached`,
       amount: reward,
     });
+  }
+
+  // Daily Champion Coin bonus (+20 Coins) when all 5 default activities are complete, respecting 150/day cap
+  const champClaimKey = `coin-daily-champ-${dateKey}`;
+  const dailyStatus = evaluateDailyCompletionStatus(state, dateKey);
+  if (dailyStatus.isDailyChampion && !nextClaimedKeys[champClaimKey]) {
+    const remainingCap = Math.max(0, DAILY_GARDEN_COIN_CAP - earnedToday);
+    if (earnedToday + DAILY_CHAMPION_COIN_BONUS <= DAILY_GARDEN_COIN_CAP) {
+      if (nextClaimedKeys === garden.claimedRewardKeys) {
+        nextClaimedKeys = { ...garden.claimedRewardKeys };
+      }
+      if (!nextDailyTotals || nextDailyTotals === garden.dailyCoinTotals) {
+        nextDailyTotals = { ...(garden.dailyCoinTotals ?? {}) };
+      }
+      nextClaimedKeys[champClaimKey] = nowIso;
+      nextCoins += DAILY_CHAMPION_COIN_BONUS;
+      earnedToday += DAILY_CHAMPION_COIN_BONUS;
+      nextDailyTotals[dateKey] = earnedToday;
+      coinsAwarded += DAILY_CHAMPION_COIN_BONUS;
+      claimedCount += 1;
+      nextTransactions = appendGardenTransaction(nextTransactions, {
+        id: `gtx-${champClaimKey}`,
+        dateKey,
+        createdAt: nowIso,
+        kind: 'activity_reward',
+        sourceKey: champClaimKey,
+        labelSnapshot: 'Daily Champion bonus (all 5 targets)',
+        amount: DAILY_CHAMPION_COIN_BONUS,
+      });
+    } else {
+      blockedByCap.push({
+        activityName: 'Daily Champion bonus',
+        reward: DAILY_CHAMPION_COIN_BONUS,
+        remainingCap,
+      });
+    }
   }
 
   if (claimedCount > 0) {
@@ -578,7 +627,10 @@ export function evaluateGardenQuests(
     (t) => t.kind === 'activity_reward' && t.dateKey === todayKey
   ).length;
   const actRewardsTodayFromKeys = Object.keys(garden.claimedRewardKeys).filter(
-    (k) => k.startsWith('coin-act-') && k.endsWith(`-${todayKey}`)
+    (k) =>
+      k.startsWith('coin-act-') &&
+      k.endsWith(`-${todayKey}`) &&
+      garden.claimedRewardKeys[k] !== LEGACY_BASELINE_MARKER
   ).length;
   const actRewardsToday = Math.max(actRewardsTodayFromTx, actRewardsTodayFromKeys);
 
@@ -595,6 +647,7 @@ export function evaluateGardenQuests(
       .map((t) => t.dateKey)
   );
   for (const key of Object.keys(garden.claimedRewardKeys)) {
+    if (garden.claimedRewardKeys[key] === LEGACY_BASELINE_MARKER) continue;
     const m = /-(\d{4}-\d{2}-\d{2})$/.exec(key);
     if (m && key.startsWith('coin-act-') && weekKeys.has(m[1])) {
       rewardDaysSet.add(m[1]);

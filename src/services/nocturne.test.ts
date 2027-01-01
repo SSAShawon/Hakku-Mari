@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createInitialUniverseState } from '../mockData/initialState';
+import { createCleanUniverseState } from './cleanState';
 import {
   buildFocusSessionFromTimer,
   createIdleTimer,
@@ -120,7 +120,7 @@ test('migrates v1 backup to v3 preserving existing records cleanly', () => {
     forest: { xp: 400, rewardHistory: [], achievements: [], decorations: [], collectedFlowers: [] },
   };
 
-  const res = migrateAndSanitizeState(v1, createInitialUniverseState);
+  const res = migrateAndSanitizeState(v1, createCleanUniverseState);
   assert.equal(res.ok, true);
   assert.ok(res.state);
   assert.equal(res.state.version, CURRENT_STATE_VERSION);
@@ -132,15 +132,15 @@ test('migrates v1 backup to v3 preserving existing records cleanly', () => {
   assert.deepEqual(res.state.namajLogs, {}); // Never fabricate prayers
   assert.deepEqual(res.state.manualActivityLogs, []); // Never fabricate manual logs
   assert.equal(res.state.activityTargets.length, 5); // Defaults seeded when absent
-  assert.ok(res.warnings.some((w) => w.includes('v1 to v4')));
+  assert.ok(res.warnings.some((w) => w.includes('v1 to v6')));
 });
 
 test('import validation rejects bad JSON/version and deduplicates records without negative finance', () => {
-  const badSyntax = validateImportJson('{oops', createInitialUniverseState);
+  const badSyntax = validateImportJson('{oops', createCleanUniverseState);
   assert.equal(badSyntax.ok, false);
   assert.ok(badSyntax.errors.length > 0);
 
-  const badVersion = validateImportJson(JSON.stringify({ version: 99 }), createInitialUniverseState);
+  const badVersion = validateImportJson(JSON.stringify({ version: 99 }), createCleanUniverseState);
   assert.equal(badVersion.ok, false);
 
   const dirty = {
@@ -166,7 +166,7 @@ test('import validation rejects bad JSON/version and deduplicates records withou
     },
   };
 
-  const res = validateImportJson(JSON.stringify(dirty), createInitialUniverseState);
+  const res = validateImportJson(JSON.stringify(dirty), createCleanUniverseState);
   assert.equal(res.ok, true);
   assert.ok(res.state);
   assert.equal(res.state.focusSessions.length, 1);
@@ -286,7 +286,7 @@ test('diary word count and reading time estimate', () => {
 // ---------------------------------------------------------------------------
 
 test('Weekly Review and Monthly Analytics return honest null/empty metrics when no data exists', () => {
-  const empty = createInitialUniverseState();
+  const empty = createCleanUniverseState();
   empty.habits = [];
   empty.focusSessions = [];
   empty.journalEntries = [];
@@ -307,7 +307,7 @@ test('Weekly Review and Monthly Analytics return honest null/empty metrics when 
 });
 
 test('reconcileAchievements unlocks once only and never duplicates XP', () => {
-  const initial = createInitialUniverseState();
+  const initial = createCleanUniverseState();
   const xpBefore = initial.forest.xp;
   const second = reconcileAchievements(initial);
   assert.equal(second.newlyUnlocked.length, 0);
@@ -365,7 +365,7 @@ test('audit: getDailyHabitStats excludes unscheduled weekdays and future habits'
 test('audit: Weekly Review never marks today as a missed/failed day', () => {
   const today = new Date(2026, 11, 31);
   const todayKey = getLocalDateKey(today);
-  const empty = createInitialUniverseState();
+  const empty = createCleanUniverseState();
   empty.habits = [];
   empty.focusSessions = [];
   const weekly = calculateWeeklyReview(empty, today);
@@ -418,7 +418,7 @@ test('audit: derived goal progress includes linked tasks via goalId and linkedTa
 });
 
 test('audit: archived habits do not count toward active achievement progress', () => {
-  const state = createInitialUniverseState();
+  const state = createCleanUniverseState();
   state.habits = [
     {
       id: 'h-arch',
@@ -443,7 +443,30 @@ test('audit: archived habits do not count toward active achievement progress', (
 });
 
 test('audit: reconcileAchievements retains all ach-* reward keys beyond 500 rewards', () => {
-  const state = createInitialUniverseState();
+  const state = createCleanUniverseState();
+  // Seed a valid already-unlocked achievement fixture so no new achievement unlocks here.
+  state.forest.achievements = [
+    {
+      id: 'ach-first-sprout',
+      title: 'First Sprout',
+      description: 'Complete your first habit check-in in the garden.',
+      unlocked: true,
+      unlockedDate: '2026-12-30',
+      xpBonus: 50,
+      icon: 'sprout',
+      category: 'Habits',
+    },
+  ];
+  state.forest.claimedXpKeys = { 'ach-ach-first-sprout': '2026-12-30T00:00:00.000Z' };
+  state.forest.rewardHistory = [
+    {
+      id: 'rew-ach-ach-first-sprout',
+      date: '2026-12-30',
+      sourceKey: 'ach-ach-first-sprout',
+      label: 'Achievement unlocked: First Sprout',
+      xp: 50,
+    },
+  ];
   const baseCount = state.forest.rewardHistory.filter((r) => r.sourceKey.startsWith('ach-')).length;
   assert.ok(baseCount > 0);
   const filler = Array.from({ length: 520 }, (_, i) => ({
@@ -463,7 +486,7 @@ test('audit: reconcileAchievements retains all ach-* reward keys beyond 500 rewa
 });
 
 test('audit: exported v2 backup round-trips cleanly and sanitizes malformed draft/achievements', () => {
-  const initial = createInitialUniverseState();
+  const initial = createCleanUniverseState();
   const exported = JSON.stringify({
     ...initial,
     version: CURRENT_STATE_VERSION,
@@ -473,7 +496,7 @@ test('audit: exported v2 backup round-trips cleanly and sanitizes malformed draf
       achievements: [null, { id: '', title: 'bad' }, { id: 'ach-first-sprout', title: 'First Sprout', unlocked: true, xpBonus: 50 }],
     },
   });
-  const res = validateImportJson(exported, createInitialUniverseState);
+  const res = validateImportJson(exported, createCleanUniverseState);
   assert.equal(res.ok, true);
   assert.ok(res.state);
   assert.equal(res.state.journalDraft?.mood, 'good');
@@ -490,7 +513,7 @@ test('audit: exported v2 backup round-trips cleanly and sanitizes malformed draf
 // ---------------------------------------------------------------------------
 
 test('checkpoint 1: migrates v2 backup to v3 preserving all existing records without fabricating history', () => {
-  const initial = createInitialUniverseState();
+  const initial = createCleanUniverseState();
   const v2 = {
     version: 2,
     settings: { ...initial.settings, name: 'Tariq' },
@@ -507,7 +530,7 @@ test('checkpoint 1: migrates v2 backup to v3 preserving all existing records wit
     focusSessionsCompleted: initial.focusSessionsCompleted,
   };
 
-  const res = migrateAndSanitizeState(v2, createInitialUniverseState);
+  const res = migrateAndSanitizeState(v2, createCleanUniverseState);
   assert.equal(res.ok, true);
   assert.ok(res.state);
   assert.equal(res.state.version, CURRENT_STATE_VERSION);
@@ -526,12 +549,17 @@ test('checkpoint 1: migrates v2 backup to v3 preserving all existing records wit
     [
       ['English', 60],
       ['Academic Study', 120],
-      ['Programming', 240],
+      ['Programming', 120],
       ['Walking', 60],
       ['Workout', 30],
     ]
   );
-  assert.ok(res.warnings.some((w) => w.includes('v2 to v4')));
+  // Effective-date history retains legacy 240 before migration and 120 from migration date onward
+  const programming = res.state.activityTargets.find((a) => a.id === 'act-programming');
+  assert.ok(programming?.targetHistory && programming.targetHistory.length >= 2);
+  assert.ok(programming.targetHistory.some((h) => h.dailyTargetMinutes === 240));
+  assert.equal(programming.targetHistory[programming.targetHistory.length - 1].dailyTargetMinutes, 120);
+  assert.ok(res.warnings.some((w) => w.includes('v2 to v6')));
 });
 
 test('checkpoint 1: preserves custom activityTargets and does not overwrite with defaults', () => {
@@ -561,7 +589,7 @@ test('checkpoint 1: preserves custom activityTargets and does not overwrite with
     ],
   };
 
-  const res = validateImportJson(JSON.stringify(customPayload), createInitialUniverseState);
+  const res = validateImportJson(JSON.stringify(customPayload), createCleanUniverseState);
   assert.equal(res.ok, true);
   assert.ok(res.state);
   assert.equal(res.state.activityTargets.length, 2);
@@ -571,7 +599,7 @@ test('checkpoint 1: preserves custom activityTargets and does not overwrite with
   // Even an intentionally empty user-configured array must NOT be overwritten
   const emptyRes = validateImportJson(
     JSON.stringify({ version: 3, activityTargets: [] }),
-    createInitialUniverseState
+    createCleanUniverseState
   );
   assert.equal(emptyRes.ok, true);
   assert.ok(emptyRes.state);
@@ -609,7 +637,7 @@ test('checkpoint 1: sanitizes invalid namajLogs and manualActivityLogs cleanly',
     ],
   };
 
-  const res = validateImportJson(JSON.stringify(dirty), createInitialUniverseState);
+  const res = validateImportJson(JSON.stringify(dirty), createCleanUniverseState);
   assert.equal(res.ok, true);
   assert.ok(res.state);
   assert.deepEqual(Object.keys(res.state.namajLogs), ['2026-12-30']);
@@ -654,7 +682,7 @@ test('checkpoint 1: FocusSession backward compatibility and activityId preservat
         { id: 'fs-legacy', date: '2026-12-29', focusedSeconds: 600, category: 'Study', label: 'Legacy' },
       ],
     }),
-    createInitialUniverseState
+    createCleanUniverseState
   );
   assert.equal(imported.ok, true);
   assert.ok(imported.state);
@@ -686,7 +714,7 @@ test('checkpoint 1.1: rejects impossible calendar dates and accepts valid leap d
     ],
   };
 
-  const res = validateImportJson(JSON.stringify(payload), createInitialUniverseState);
+  const res = validateImportJson(JSON.stringify(payload), createCleanUniverseState);
   assert.equal(res.ok, true);
   assert.ok(res.state);
   assert.deepEqual(Object.keys(res.state.namajLogs), ['2028-02-29']);
@@ -721,7 +749,7 @@ test('checkpoint 1.1: validates ISO timestamps cleanly and rejects malformed upd
     ],
   };
 
-  const res = validateImportJson(JSON.stringify(payload), createInitialUniverseState);
+  const res = validateImportJson(JSON.stringify(payload), createCleanUniverseState);
   assert.equal(res.ok, true);
   assert.ok(res.state);
   assert.equal(res.state.namajLogs['2026-12-30'].updatedAt, undefined);
@@ -751,7 +779,7 @@ test('checkpoint 1.1: rejects fractional, zero, negative, and excessive targets 
     ],
   };
 
-  const res = validateImportJson(JSON.stringify(payload), createInitialUniverseState);
+  const res = validateImportJson(JSON.stringify(payload), createCleanUniverseState);
   assert.equal(res.ok, true);
   assert.ok(res.state);
   assert.deepEqual(res.state.activityTargets.map((a) => a.id), ['a-ok']);
@@ -774,7 +802,7 @@ test('checkpoint 1.1: partially malformed activityTargets normalizes order to 0.
     ],
   };
 
-  const res = validateImportJson(JSON.stringify(payload), createInitialUniverseState);
+  const res = validateImportJson(JSON.stringify(payload), createCleanUniverseState);
   assert.equal(res.ok, true);
   assert.ok(res.state);
   assert.deepEqual(
@@ -790,7 +818,7 @@ test('checkpoint 1.1: partially malformed activityTargets normalizes order to 0.
 });
 
 test('checkpoint 1.1: v3 export/import round-trip and v1 -> v3 -> v3 migration idempotency', () => {
-  const base = createInitialUniverseState();
+  const base = createCleanUniverseState();
   const v3Input = {
     ...base,
     version: 3,
@@ -813,10 +841,10 @@ test('checkpoint 1.1: v3 export/import round-trip and v1 -> v3 -> v3 migration i
     ],
   };
 
-  const pass1 = validateImportJson(JSON.stringify(v3Input), createInitialUniverseState);
+  const pass1 = validateImportJson(JSON.stringify(v3Input), createCleanUniverseState);
   assert.equal(pass1.ok, true);
   assert.ok(pass1.state);
-  const pass2 = validateImportJson(JSON.stringify(pass1.state), createInitialUniverseState);
+  const pass2 = validateImportJson(JSON.stringify(pass1.state), createCleanUniverseState);
   assert.equal(pass2.ok, true);
   assert.ok(pass2.state);
   assert.equal(pass2.warnings.length, 0);
@@ -825,21 +853,23 @@ test('checkpoint 1.1: v3 export/import round-trip and v1 -> v3 -> v3 migration i
   assert.deepEqual(pass2.state.manualActivityLogs, pass1.state.manualActivityLogs);
   // Orphaned manual log referencing a non-existent activityId is preserved
   assert.equal(pass2.state.manualActivityLogs[0].activityId, 'act-deleted-previously');
-  // Achievements & reward history preserved identically (JSON-equivalent with base, strictly identical across re-imports)
-  assert.deepEqual(pass2.state.forest.achievements, pass1.state.forest.achievements);
+  // Achievements stay JSON-identical across re-imports (sanitization may add an
+  // explicit `unlockedDate: undefined`), with none unlocked from clean input.
   assert.deepEqual(
     JSON.parse(JSON.stringify(pass2.state.forest.achievements)),
-    JSON.parse(JSON.stringify(base.forest.achievements))
+    JSON.parse(JSON.stringify(pass1.state.forest.achievements))
   );
-  assert.deepEqual(pass2.state.forest.rewardHistory, base.forest.rewardHistory);
+  assert.equal(pass2.state.forest.achievements.length > 0, true);
+  assert.equal(pass2.state.forest.achievements.some((a) => a.unlocked), false);
+  assert.deepEqual(pass2.state.forest.rewardHistory, []);
 
   // v1 -> v3 -> v3 idempotency
   const v1 = { version: 1, habits: base.habits, tasks: [], goals: [], journalEntries: [], forest: base.forest };
-  const mig1 = migrateAndSanitizeState(v1, createInitialUniverseState);
+  const mig1 = migrateAndSanitizeState(v1, createCleanUniverseState);
   assert.equal(mig1.ok, true);
   assert.ok(mig1.state);
   assert.equal(mig1.state.version, CURRENT_STATE_VERSION);
-  const mig2 = migrateAndSanitizeState(mig1.state, createInitialUniverseState);
+  const mig2 = migrateAndSanitizeState(mig1.state, createCleanUniverseState);
   assert.equal(mig2.ok, true);
   assert.ok(mig2.state);
   assert.equal(mig2.warnings.length, 0);
@@ -870,7 +900,7 @@ test('checkpoint 1.1: explicit null new fields and legacy activeTimer without ac
     },
   };
 
-  const res = validateImportJson(JSON.stringify(payload), createInitialUniverseState);
+  const res = validateImportJson(JSON.stringify(payload), createCleanUniverseState);
   assert.equal(res.ok, true);
   assert.ok(res.state);
   assert.deepEqual(res.state.namajLogs, {});
@@ -946,7 +976,7 @@ test('namaj: day counts, streaks (today open allowed), period summary, and perma
   assert.equal(ms[0].met, false);
 
   // Permanent milestone achievement unlocks once at 50 and stays unlocked even if unmarked
-  const state = createInitialUniverseState();
+  const state = createCleanUniverseState();
   state.namajLogs = {};
   for (let i = 0; i < 10; i++) {
     const dk = d(-i);
@@ -956,8 +986,10 @@ test('namaj: day counts, streaks (today open allowed), period summary, and perma
   const xpBefore = state.forest.xp;
   const unlockedRes = reconcileAchievements(state, d(0));
   assert.ok(unlockedRes.newlyUnlocked.some((a) => a.id === 'ach-namaj-50'));
+  // 10 full days also unlocks the 7-full-day badge (ach-namaj-days-7, +60 XP) alongside ach-namaj-50 (+75 XP)
+  assert.ok(unlockedRes.newlyUnlocked.some((a) => a.id === 'ach-namaj-days-7'));
   const xpAfterUnlock = unlockedRes.state.forest.xp;
-  assert.equal(xpAfterUnlock, xpBefore + 75);
+  assert.equal(xpAfterUnlock, xpBefore + 75 + 60);
 
   // Unmark a prayer so total drops to 49 — badge stays unlocked and XP is not duplicated
   const droppedState = {
@@ -987,7 +1019,7 @@ test('namaj: day counts, streaks (today open allowed), period summary, and perma
 });
 
 test('activities: timer and manual minutes derive separately with zero double-counting and update on delete', () => {
-  const base = createInitialUniverseState();
+  const base = createCleanUniverseState();
   const today = getLocalDateKey();
   const yesterday = getOffsetDateKey(-1);
 
@@ -1068,7 +1100,7 @@ test('activities: timer and manual minutes derive separately with zero double-co
 });
 
 test('activities: empty analytics reports honest zero/null values without fabrication', () => {
-  const empty = createInitialUniverseState();
+  const empty = createCleanUniverseState();
   empty.focusSessions = [];
   empty.manualActivityLogs = [];
   const today = getLocalDateKey();

@@ -5,7 +5,7 @@ import {
   DREAMSCAPE_SCENE_DAYLIGHT,
   DREAMSCAPE_SCENE_GOLDEN,
   DREAMSCAPE_SCENE_MOONLIGHT,
-} from '../../mockData/initialState';
+} from '../../constants/images';
 import {
   formatLongDate,
   getTimeGreeting,

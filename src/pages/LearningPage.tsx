@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import { useUniverse } from '../hooks/useUniverse';
-import { DREAMSCAPE_LIBRARY_DREAM } from '../mockData/initialState';
+import { DREAMSCAPE_LIBRARY_DREAM } from '../constants/images';
 import type { BookItem } from '../types/universe';
 import {
   ModalDialog,

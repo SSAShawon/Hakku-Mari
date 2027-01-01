@@ -23,9 +23,18 @@ import type {
   UniverseState,
 } from '../types/universe';
 import { getLocalDateKey } from './calculations';
+import { CURRENT_STATE_VERSION, createCleanUniverseState } from './cleanState';
 import { GARDEN_CATALOG_MAP, GARDEN_GRID_SIZE, GARDEN_REGION_MAP, LANDMARK_ITEMS, MAX_VISIBLE_TRANSACTIONS, createInitialGardenState } from './gardenCatalog';
+import {
+  LEGACY_BASELINE_MARKER,
+  evaluateAchievements,
+  evaluateDailyCompletionStatus,
+  getActivityMinutesForDate,
+  getActivityTargetMinutesForDate,
+  reconcileAchievements,
+} from './metrics';
 
-export const CURRENT_STATE_VERSION = 4;
+export { CURRENT_STATE_VERSION };
 
 const KNOWN_TOP_LEVEL_KEYS = new Set<string>([
   'version',
@@ -125,6 +134,29 @@ function isPositiveIntInRange(v: unknown, min: number, max: number): v is number
 function safeFinite(v: unknown, fallback = 0): number {
   const num = Number(v);
   return Number.isFinite(num) ? num : fallback;
+}
+
+function sanitizeTimestampMap(
+  mapRaw: unknown,
+  allowLegacyMarker = false
+): { map: Record<string, string>; removed: number } {
+  const map: Record<string, string> = {};
+  let removed = 0;
+  if (!isObject(mapRaw)) return { map, removed };
+  for (const [k, v] of Object.entries(mapRaw)) {
+    if (!k.trim()) {
+      removed += 1;
+      continue;
+    }
+    if (allowLegacyMarker && v === LEGACY_BASELINE_MARKER) {
+      map[k] = LEGACY_BASELINE_MARKER;
+    } else if (isValidIsoTimestamp(v)) {
+      map[k] = v.trim();
+    } else {
+      removed += 1;
+    }
+  }
+  return { map, removed };
 }
 
 function dedupeById<T extends { id: string }>(items: T[]): { list: T[]; removed: number } {
@@ -355,7 +387,7 @@ function sanitizeJournalEntries(raw: unknown): { entries: JournalEntry[]; remove
   return { entries, removed };
 }
 
-function sanitizeActiveTimer(raw: unknown): ActiveTimerState | null {
+export function sanitizeActiveTimer(raw: unknown): ActiveTimerState | null {
   if (!isObject(raw)) return null;
   if (typeof raw.id !== 'string' || !raw.id) return null;
   return {
@@ -503,6 +535,24 @@ function sanitizeActivityTargets(raw: unknown): { targets: ActivityTarget[]; rem
       ? item.createdAt.trim()
       : new Date().toISOString();
 
+    const historyByDate = new Map<string, number>();
+    if (Array.isArray(item.targetHistory)) {
+      for (const entry of item.targetHistory) {
+        if (
+          isObject(entry) &&
+          isDateKey(entry.effectiveFrom) &&
+          isPositiveIntInRange(entry.dailyTargetMinutes, 1, 1440)
+        ) {
+          historyByDate.set(entry.effectiveFrom, entry.dailyTargetMinutes);
+        } else {
+          removed += 1;
+        }
+      }
+    }
+    const targetHistory = Array.from(historyByDate.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([effectiveFrom, dailyTargetMinutes]) => ({ effectiveFrom, dailyTargetMinutes }));
+
     indexed.push({
       sortOrder,
       originalIndex: i,
@@ -520,6 +570,7 @@ function sanitizeActivityTargets(raw: unknown): { targets: ActivityTarget[]; rem
         supportsManualLog: typeof item.supportsManualLog === 'boolean' ? item.supportsManualLog : undefined,
         createdAt,
         archived: Boolean(item.archived),
+        ...(targetHistory.length > 0 ? { targetHistory } : {}),
       },
     });
   }
@@ -701,14 +752,15 @@ function sanitizeGardenState(raw: unknown): { garden: GardenState; removed: numb
     }
   }
 
-  const sanitizeTimestampMap = (mapRaw: unknown): Record<string, string> => {
-    const out: Record<string, string> = {};
-    if (!isObject(mapRaw)) return out;
-    for (const [k, v] of Object.entries(mapRaw)) {
-      if (k.trim() && isValidIsoTimestamp(v)) out[k] = v.trim();
-      else removed += 1;
-    }
-    return out;
+  const strictTimestampMap = (mapRaw: unknown): Record<string, string> => {
+    const res = sanitizeTimestampMap(mapRaw, false);
+    removed += res.removed;
+    return res.map;
+  };
+  const claimTimestampMap = (mapRaw: unknown): Record<string, string> => {
+    const res = sanitizeTimestampMap(mapRaw, true);
+    removed += res.removed;
+    return res.map;
   };
 
   const seenTxIds = new Set<string>();
@@ -781,12 +833,12 @@ function sanitizeGardenState(raw: unknown): { garden: GardenState; removed: numb
       soilPlots,
       plantedCrops,
       placedObjects,
-      discoveredSpecies: sanitizeTimestampMap(raw.discoveredSpecies),
-      claimedRewardKeys: sanitizeTimestampMap(raw.claimedRewardKeys),
+      discoveredSpecies: strictTimestampMap(raw.discoveredSpecies),
+      claimedRewardKeys: claimTimestampMap(raw.claimedRewardKeys),
       dailyCoinTotals,
-      claimedXpKeys: sanitizeTimestampMap(raw.claimedXpKeys),
-      claimedQuestKeys: sanitizeTimestampMap(raw.claimedQuestKeys),
-      unlockedAchievements: sanitizeTimestampMap(raw.unlockedAchievements),
+      claimedXpKeys: strictTimestampMap(raw.claimedXpKeys),
+      claimedQuestKeys: strictTimestampMap(raw.claimedQuestKeys),
+      unlockedAchievements: strictTimestampMap(raw.unlockedAchievements),
       transactions: transactions.slice(0, MAX_VISIBLE_TRANSACTIONS),
       seasonOverride,
       ambientEnabled: typeof raw.ambientEnabled === 'boolean' ? raw.ambientEnabled : true,
@@ -794,16 +846,27 @@ function sanitizeGardenState(raw: unknown): { garden: GardenState; removed: numb
   };
 }
 
+export interface MigrateStateOptions {
+  /** Local calendar cutoff for v<6 migrations (defaults to local today) */
+  migrationDate?: string;
+  /** Timestamp used for regular claim writes during migration */
+  nowIso?: string;
+}
+
 /**
- * Safely migrates a persisted v1, v2, v3, or v4 object into a clean v4 UniverseState,
+ * Safely migrates a persisted v1–v5 object into a clean v6 UniverseState,
  * preserving all existing user records without overwriting or fabricating data.
+ * v6 inputs are sanitized idempotently without applying legacy reward baselines.
  */
 export function migrateAndSanitizeState(
   raw: unknown,
-  fallback: () => UniverseState
+  _legacyFallback?: () => UniverseState,
+  options?: MigrateStateOptions
 ): ImportValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
+  const migrationDate = isDateKey(options?.migrationDate) ? options.migrationDate : getLocalDateKey();
+  const migrationNowIso = isValidIsoTimestamp(options?.nowIso) ? options.nowIso.trim() : new Date().toISOString();
   const emptyStats = {
     habits: 0,
     tasks: 0,
@@ -828,28 +891,30 @@ export function migrateAndSanitizeState(
   }
 
   const version = safeFinite(raw.version, 0);
-  if (version !== 1 && version !== 2 && version !== 3 && version !== 4) {
+  if (version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5 && version !== 6) {
     return {
       ok: false,
-      errors: [`Unsupported backup schema version (${String(raw.version)}). Expected version 1, 2, 3, or 4.`],
+      errors: [`Unsupported backup schema version (${String(raw.version)}). Expected version 1, 2, 3, 4, 5, or 6.`],
       warnings,
       stats: emptyStats,
     };
   }
 
-  if (version === 1 || version === 2 || version === 3) {
-    warnings.push(`Migrated schema from v${version} to v4 — all existing records preserved.`);
+  if (version < CURRENT_STATE_VERSION) {
+    warnings.push(`Migrated schema from v${version} to v6 — all existing records preserved.`);
   }
 
   // Never silently drop unknown top-level legacy fields without reporting them
   const unknownKeys = Object.keys(raw).filter((k) => !KNOWN_TOP_LEVEL_KEYS.has(k));
   if (unknownKeys.length > 0) {
     warnings.push(
-      `Unknown top-level field${unknownKeys.length === 1 ? '' : 's'} detected (${unknownKeys.join(', ')}) — preserved verbatim in pre-v4 backup if present.`
+      `Unknown top-level field${unknownKeys.length === 1 ? '' : 's'} detected (${unknownKeys.join(', ')}) — preserved verbatim in the versioned backup snapshot when present.`
     );
   }
 
-  const base = fallback();
+  // Missing fields are always filled from clean defaults — never from a caller's
+  // factory, which could silently inject fabricated history or achievements.
+  const base = createCleanUniverseState(migrationNowIso);
   const hasExplicitHabits = Array.isArray(raw.habits);
   const hasExplicitTasks = Array.isArray(raw.tasks);
   const hasExplicitGoals = Array.isArray(raw.goals);
@@ -862,8 +927,8 @@ export function migrateAndSanitizeState(
   const hasExplicitGardenKey = Object.prototype.hasOwnProperty.call(raw, 'garden');
   const hasExplicitGarden = isObject(raw.garden);
 
-  // FIX 6: Do NOT silently replace a corrupted v4 `garden` field with a fresh 75-Coin Starter Garden
-  if (version === 4 && hasExplicitGardenKey && !hasExplicitGarden) {
+  // FIX 6: Do NOT silently replace a corrupted v4/v5 `garden` field with a fresh 75-Coin Starter Garden
+  if (version >= 4 && hasExplicitGardenKey && !hasExplicitGarden) {
     return {
       ok: false,
       errors: [
@@ -873,7 +938,7 @@ export function migrateAndSanitizeState(
       stats: emptyStats,
     };
   }
-  if (version === 4 && hasExplicitGarden) {
+  if (version >= 4 && hasExplicitGarden) {
     const g = raw.garden as Record<string, unknown>;
     const hasInvalidCoins = Object.prototype.hasOwnProperty.call(g, 'coins') && !isPositiveIntInRange(g.coins, 0, 10_000_000);
     const hasInvalidXp = Object.prototype.hasOwnProperty.call(g, 'xp') && !isPositiveIntInRange(g.xp, 0, 100_000_000);
@@ -908,6 +973,30 @@ export function migrateAndSanitizeState(
   const activityTargetRes = hasExplicitActivityTargets
     ? sanitizeActivityTargets(raw.activityTargets)
     : { targets: base.activityTargets, removed: 0 };
+
+  // v6 migration: Programming default target 240 -> 120 effective from migrationDate,
+  // while every earlier calendar date keeps the legacy 240-minute target via history.
+  if (version < 6) {
+    activityTargetRes.targets = activityTargetRes.targets.map((act) => {
+      if (act.id !== 'act-programming') return act;
+      if (act.dailyTargetMinutes !== 240 && act.dailyTargetMinutes !== 120) return act;
+      const historyByDate = new Map<string, number>();
+      for (const entry of act.targetHistory ?? []) {
+        historyByDate.set(entry.effectiveFrom, entry.dailyTargetMinutes);
+      }
+      const hasEarlierHistory = Array.from(historyByDate.keys()).some((dk) => dk < migrationDate);
+      if (!hasEarlierHistory) {
+        const createdDate = isValidIsoTimestamp(act.createdAt) ? act.createdAt.slice(0, 10) : '';
+        const legacyStart = isDateKey(createdDate) && createdDate < migrationDate ? createdDate : '1970-01-01';
+        historyByDate.set(legacyStart, 240);
+      }
+      historyByDate.set(migrationDate, 120);
+      const targetHistory = Array.from(historyByDate.entries())
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([effectiveFrom, dailyTargetMinutes]) => ({ effectiveFrom, dailyTargetMinutes }));
+      return { ...act, dailyTargetMinutes: 120, targetHistory };
+    });
+  }
   const manualActivityRes = hasExplicitManualActivityLogs
     ? sanitizeManualActivityLogs(raw.manualActivityLogs)
     : { logs: [], removed: 0 };
@@ -939,8 +1028,9 @@ export function migrateAndSanitizeState(
   const rawFinance = isObject(raw.finance) ? raw.finance : {};
   const rawLearning = isObject(raw.learning) ? raw.learning : {};
   const rawCareer = isObject(raw.career) ? raw.career : {};
+  const forestClaimRes = sanitizeTimestampMap(rawForest.claimedXpKeys, true);
 
-  const merged: UniverseState = {
+  let merged: UniverseState = {
     ...base,
     version: CURRENT_STATE_VERSION,
     settings: {
@@ -974,6 +1064,7 @@ export function migrateAndSanitizeState(
       ...base.forest,
       xp: Math.max(0, Math.round(safeFinite(rawForest.xp, base.forest.xp))),
       rewardHistory: rewardRes.rewards,
+      claimedXpKeys: forestClaimRes.map,
       achievements: sanitizeAchievements(rawForest.achievements, base.forest.achievements),
       decorations: Array.isArray(rawForest.decorations)
         ? (rawForest.decorations as UniverseState['forest']['decorations'])
@@ -1015,6 +1106,81 @@ export function migrateAndSanitizeState(
     lastUpdated: typeof raw.lastUpdated === 'string' ? raw.lastUpdated : new Date().toISOString(),
   };
 
+  if (version < CURRENT_STATE_VERSION) {
+    // Harvest already-paid legacy claims so existing ledger/rewards are never re-classified as baseline.
+    const forestClaimMap: Record<string, string> = { ...(merged.forest.claimedXpKeys ?? {}) };
+    for (const reward of merged.forest.rewardHistory) {
+      if (!forestClaimMap[reward.sourceKey]) forestClaimMap[reward.sourceKey] = migrationNowIso;
+    }
+    const gardenClaimMap: Record<string, string> = { ...merged.garden.claimedRewardKeys };
+    for (const tx of merged.garden.transactions) {
+      if (tx.kind === 'activity_reward' && tx.sourceKey && !gardenClaimMap[tx.sourceKey]) {
+        gardenClaimMap[tx.sourceKey] = tx.createdAt;
+      }
+    }
+
+    // Suppress retroactive Profile XP / Garden Coins for pre-existing completed activity dates.
+    for (const act of merged.activityTargets) {
+      const logDates = new Set<string>();
+      for (const s of merged.focusSessions) {
+        if (s.activityId === act.id && s.date <= migrationDate) logDates.add(s.date);
+      }
+      for (const ml of merged.manualActivityLogs) {
+        if (ml.activityId === act.id && ml.date <= migrationDate) logDates.add(ml.date);
+      }
+      for (const dk of logDates) {
+        const mins = getActivityMinutesForDate(merged, act.id, dk);
+        const target = getActivityTargetMinutesForDate(act, dk);
+        if (mins.totalMinutes < target) continue;
+        const xpKey = `act-xp-${act.id}-${dk}`;
+        if (!forestClaimMap[xpKey]) forestClaimMap[xpKey] = LEGACY_BASELINE_MARKER;
+        const coinKey = `coin-act-${act.id}-${dk}`;
+        if (!gardenClaimMap[coinKey]) gardenClaimMap[coinKey] = LEGACY_BASELINE_MARKER;
+      }
+    }
+
+    // Suppress retroactive Daily Champion daily rewards for pre-existing qualifying dates.
+    const candidateDates = new Set<string>();
+    for (const s of merged.focusSessions) if (s.date <= migrationDate) candidateDates.add(s.date);
+    for (const ml of merged.manualActivityLogs) if (ml.date <= migrationDate) candidateDates.add(ml.date);
+    for (const dk of Object.keys(merged.namajLogs)) if (dk <= migrationDate) candidateDates.add(dk);
+    for (const j of merged.journalEntries) if (j.date <= migrationDate) candidateDates.add(j.date);
+    for (const dk of Object.keys(merged.diaryPages ?? {})) if (dk <= migrationDate) candidateDates.add(dk);
+    for (const t of merged.tasks) if (t.date <= migrationDate) candidateDates.add(t.date);
+    for (const dk of candidateDates) {
+      const status = evaluateDailyCompletionStatus(merged, dk);
+      if (!status.isDailyChampion) continue;
+      const xpKey = `daily-champ-xp-${dk}`;
+      if (!forestClaimMap[xpKey]) forestClaimMap[xpKey] = LEGACY_BASELINE_MARKER;
+      const coinKey = `coin-daily-champ-${dk}`;
+      if (!gardenClaimMap[coinKey]) gardenClaimMap[coinKey] = LEGACY_BASELINE_MARKER;
+    }
+
+    merged = {
+      ...merged,
+      forest: { ...merged.forest, claimedXpKeys: forestClaimMap },
+      garden: { ...merged.garden, claimedRewardKeys: gardenClaimMap },
+    };
+
+    // Historical badges may unlock, but never pay retroactive one-time XP.
+    for (const ev of evaluateAchievements(merged, migrationDate)) {
+      if (!ev.met) continue;
+      const key = `ach-${ev.id}`;
+      if (!forestClaimMap[key]) forestClaimMap[key] = LEGACY_BASELINE_MARKER;
+    }
+    for (const saved of merged.forest.achievements) {
+      if (!saved.unlocked) continue;
+      const key = `ach-${saved.id}`;
+      if (!forestClaimMap[key]) forestClaimMap[key] = LEGACY_BASELINE_MARKER;
+    }
+    merged = {
+      ...merged,
+      forest: { ...merged.forest, claimedXpKeys: forestClaimMap },
+    };
+    const achReconciled = reconcileAchievements(merged, migrationDate);
+    merged = achReconciled.state;
+  }
+
   return {
     ok: true,
     state: merged,
@@ -1038,11 +1204,12 @@ export function migrateAndSanitizeState(
 
 export function validateImportJson(
   jsonText: string,
-  fallback: () => UniverseState
+  legacyFallback?: () => UniverseState,
+  options?: MigrateStateOptions
 ): ImportValidationResult {
   try {
     const parsed = JSON.parse(jsonText) as unknown;
-    return migrateAndSanitizeState(parsed, fallback);
+    return migrateAndSanitizeState(parsed, legacyFallback, options);
   } catch (err) {
     return {
       ok: false,

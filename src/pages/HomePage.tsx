@@ -1,53 +1,54 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
+  Award,
   Check,
-  Droplets,
+  Clock,
+  Coins,
   Moon,
+  Play,
   Plus,
+  Sparkles,
+  Sun,
+  Sunrise,
+  Sunset,
 } from 'lucide-react';
-import {
-  Area,
-  AreaChart,
-  CartesianGrid,
-  PolarAngleAxis,
-  PolarGrid,
-  Radar,
-  RadarChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
 import { useUniverse } from '../hooks/useUniverse';
+import { formatLongDate } from '../services/calculations';
 import {
-  calculateGoalProgress,
-  calculateLifeBalance,
-  formatHoursMinutes,
-  getDailyHabitStats,
-  getHabitProgressRatio,
-  getWeeklyHabitSeries,
-  isHabitCompletedOn,
-  isHabitRestOn,
-} from '../services/calculations';
+  NAMAJ_MILESTONES,
+  PRAYER_LABELS,
+  PRAYER_ORDER,
+  calculateDailyActivityProgress,
+  calculateDerivedGoalProgress,
+  calculateNamajStreaks,
+  evaluateAchievements,
+  evaluateDailyCompletionStatus,
+  getActivityBadgeProgress,
+  getActivityProfileXpReward,
+  getLinkedTasksForGoal,
+  getNamajDayCount,
+  getTotalCompletedPrayers,
+} from '../services/metrics';
+import { getActivityCoinReward } from '../services/gardenEngine';
+import { FocusTimerCard } from '../components/planner/FocusTimerCard';
+import { LivingDreamscapeHero } from '../components/home/LivingDreamscapeHero';
+import { BadgeEmblem, CollectibleBadgeCard, inferBadgeFamily } from '../components/ui/BadgeEmblem';
 import {
   BotanicalRule,
-  CornerSprig,
-  FlowerIllustration,
   ModalDialog,
   ProgressBar,
   SectionTitle,
   StatMetric,
   SurfaceCard,
 } from '../components/ui/BotanicalUI';
-import { LivingDreamscapeHero } from '../components/home/LivingDreamscapeHero';
-import type { MoodType } from '../types/universe';
+import type { ActivityTarget, PrayerName } from '../types/universe';
 
-const MOOD_LABELS: Record<MoodType, string> = {
-  rough: 'Rough',
-  low: 'Low',
-  okay: 'Okay',
-  good: 'Good',
-  great: 'Great',
+const PRAYER_ICONS: Record<PrayerName, React.ComponentType<{ className?: string }>> = {
+  fajr: Sunrise,
+  dhuhr: Sun,
+  asr: Sun,
+  maghrib: Sunset,
+  isha: Moon,
 };
 
 export function HomePage() {
@@ -55,79 +56,167 @@ export function HomePage() {
     state,
     todayKey,
     setRoute,
-    toggleHabitComplete,
-    pourWaterGlass,
-    toggleTaskComplete,
-    saveJournalEntry,
-    updateSettings,
     levelInfo,
+    saveTask,
+    toggleTaskComplete,
+    togglePrayer,
+    addManualActivityLog,
+    updateActiveTimer,
+    updateSettings,
+    pushToast,
   } = useUniverse();
 
-  const [quickMood, setQuickMood] = useState<MoodType>(state.journalEntries[0]?.mood ?? 'good');
-  const [quickNote, setQuickNote] = useState('');
+  const focusCenterRef = useRef<HTMLDivElement>(null);
+
+  // Quick task creation state
+  const [quickTaskTitle, setQuickTaskTitle] = useState('');
+  const [quickTaskMins, setQuickTaskMins] = useState('30');
+
+  // Arrange View widget customization (backed by settings.hiddenWidgets)
   const [customizeOpen, setCustomizeOpen] = useState(false);
-
-  const habitStats = useMemo(() => getDailyHabitStats(state.habits, todayKey), [state.habits, todayKey]);
-  const weeklySeries = useMemo(() => getWeeklyHabitSeries(state.habits), [state.habits]);
-  const lifeBalance = useMemo(() => calculateLifeBalance(state, todayKey), [state, todayKey]);
-
-  const activeHabits = useMemo(
-    () => state.habits.filter((h) => !h.archived && !h.paused),
-    [state.habits]
-  );
-
-  const todayWater = state.waterLogs[todayKey] ?? {
-    date: todayKey,
-    glasses: 0,
-    mlPerGlass: 250,
-    goalGlasses: 8,
-    entries: [],
-  };
-
-  const latestSleep = state.sleepLogs[0];
-  const todayTasks = useMemo(
-    () => state.tasks.filter((t) => t.date === todayKey),
-    [state.tasks, todayKey]
-  );
-  const upcomingEvents = useMemo(
-    () => [...state.events].filter((e) => e.date >= todayKey).sort((a, b) => a.date.localeCompare(b.date)).slice(0, 4),
-    [state.events, todayKey]
-  );
-  const hidden = state.settings.hiddenWidgets;
-  const showWidget = (id: string) => !hidden.includes(id);
-
+  const hiddenWidgets = state.settings.hiddenWidgets ?? [];
+  const showWidget = (id: string) => !hiddenWidgets.includes(id);
   const toggleWidget = (id: string) => {
-    const next = hidden.includes(id) ? hidden.filter((w) => w !== id) : [...hidden, id];
+    const next = hiddenWidgets.includes(id)
+      ? hiddenWidgets.filter((w) => w !== id)
+      : [...hiddenWidgets, id];
     updateSettings({ hiddenWidgets: next });
   };
 
-  const handleQuickJournal = (e: React.FormEvent) => {
+  // Quick manual log modal (Walking / Workout)
+  const [manualActivity, setManualActivity] = useState<ActivityTarget | null>(null);
+  const [manualMins, setManualMins] = useState('30');
+  const [manualNote, setManualNote] = useState('');
+  const [manualError, setManualError] = useState('');
+
+  const dailyStatus = useMemo(
+    () => evaluateDailyCompletionStatus(state, todayKey),
+    [state, todayKey]
+  );
+
+  const activityRows = useMemo(
+    () => calculateDailyActivityProgress(state, todayKey),
+    [state, todayKey]
+  );
+
+  const todayTasks = useMemo(
+    () =>
+      state.tasks
+        .filter((t) => t.date === todayKey)
+        .sort((a, b) => Number(a.completed) - Number(b.completed)),
+    [state.tasks, todayKey]
+  );
+  const pendingTasksCount = todayTasks.filter((t) => !t.completed).length;
+  const completedTasksCount = todayTasks.filter((t) => t.completed).length;
+
+  const namajLogs = state.namajLogs ?? {};
+  const todayNamaj = namajLogs[todayKey];
+  const todayPrayers = todayNamaj
+    ? todayNamaj.prayers
+    : { fajr: false, dhuhr: false, asr: false, maghrib: false, isha: false };
+  const namajCount = getNamajDayCount(todayNamaj);
+  const namajPercent = Math.round((namajCount / 5) * 100);
+  const namajStreaks = useMemo(() => calculateNamajStreaks(namajLogs), [namajLogs]);
+  const totalPrayers = useMemo(() => getTotalCompletedPrayers(namajLogs), [namajLogs]);
+  const nextNamajMilestone = NAMAJ_MILESTONES.find((m) => totalPrayers < m);
+
+  const achievementEvals = useMemo(
+    () => evaluateAchievements(state, todayKey),
+    [state, todayKey]
+  );
+  const achById = useMemo(
+    () => new Map(state.forest.achievements.map((a) => [a.id, a])),
+    [state.forest.achievements]
+  );
+  const recentUnlocked = useMemo(
+    () =>
+      achievementEvals
+        .filter((ev) => achById.get(ev.id)?.unlocked)
+        .sort((a, b) =>
+          (achById.get(b.id)?.unlockedDate ?? '').localeCompare(
+            achById.get(a.id)?.unlockedDate ?? ''
+          )
+        )
+        .slice(0, 4),
+    [achievementEvals, achById]
+  );
+  const nextBadges = useMemo(
+    () =>
+      achievementEvals
+        .filter((ev) => !achById.get(ev.id)?.unlocked && ev.current > 0)
+        .sort((a, b) => b.current / Math.max(1, b.target) - a.current / Math.max(1, a.target))
+        .slice(0, 4),
+    [achievementEvals, achById]
+  );
+
+  const upcomingEvents = useMemo(
+    () =>
+      [...state.events]
+        .filter((e) => e.date >= todayKey)
+        .sort((a, b) => a.date.localeCompare(b.date))
+        .slice(0, 4),
+    [state.events, todayKey]
+  );
+  const activeGoals = useMemo(
+    () => state.goals.filter((g) => g.status !== 'archived').slice(0, 3),
+    [state.goals]
+  );
+
+  const handleQuickTask = (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmed = quickNote.trim();
-    if (!trimmed) return;
-    saveJournalEntry({
+    const clean = quickTaskTitle.trim();
+    if (!clean) return;
+    saveTask({
+      title: clean,
       date: todayKey,
-      title: trimmed.length > 48 ? `${trimmed.slice(0, 45)}...` : trimmed,
-      mood: quickMood,
-      energy: 4,
-      goodThings: ['', '', ''],
-      body: trimmed,
-      tags: ['quick note'],
+      durationMinutes: Math.max(5, Math.min(720, Math.round(Number(quickTaskMins) || 30))),
+      category: 'Personal',
+      priority: 'medium',
+      completed: false,
+      recurring: 'none',
     });
-    setQuickNote('');
+    setQuickTaskTitle('');
   };
 
-  const activeGoalCount = Math.max(1, habitStats.activeCount - habitStats.restCount);
+  const handleStartActivityFocus = (act: ActivityTarget) => {
+    updateActiveTimer((prev) => ({
+      ...prev,
+      activityId: act.id,
+      category: act.focusCategory ?? prev.category,
+      label: prev.label.trim() ? prev.label : act.name,
+    }));
+    pushToast(`Focus Center linked to ${act.name}.`, 'sage');
+    focusCenterRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+
+  const handleSaveManual = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!manualActivity) return;
+    const mins = Number(manualMins);
+    if (!Number.isInteger(mins) || mins < 1 || mins > 1440) {
+      setManualError('Enter a whole number between 1 and 1440 minutes.');
+      return;
+    }
+    addManualActivityLog(manualActivity.id, todayKey, mins, manualNote);
+    setManualActivity(null);
+  };
+
+  const totalActivityMinutesToday = activityRows.reduce((s, r) => s + r.totalMinutes, 0);
+  const totalActivityTargetToday = activityRows.reduce((s, r) => s + r.targetMinutes, 0);
+  const overallActivityPct =
+    totalActivityTargetToday > 0
+      ? Math.min(100, Math.round((totalActivityMinutesToday / totalActivityTargetToday) * 100))
+      : 0;
 
   return (
-    <div className="space-y-9 md:space-y-12">
-      {/* Time-Based Living Dreamscape Hero Portal */}
+    <div className="space-y-10 md:space-y-12">
+      {/* A. Daily Welcome & Overview */}
       <LivingDreamscapeHero
         userName={state.settings.name}
-        completedCount={habitStats.completedCount}
-        activeGoalCount={activeGoalCount}
-        restCount={habitStats.restCount}
-        completionPercent={habitStats.percentage}
+        completedCount={dailyStatus.activitiesDone}
+        activeGoalCount={Math.max(1, dailyStatus.activitiesTotal)}
+        restCount={0}
+        completionPercent={overallActivityPct}
         level={levelInfo.level}
         levelTitle={levelInfo.title}
         xpIntoLevel={levelInfo.xpIntoLevel}
@@ -138,328 +227,478 @@ export function HomePage() {
         onCustomize={() => setCustomizeOpen(true)}
       />
 
-      {/* Open Unboxed Horizon Ledger Metrics */}
+      {/* Perfect Day / Daily Champion Special Completion Banner */}
+      {(dailyStatus.isPerfectDay || dailyStatus.isDailyChampion) && (
+        <SurfaceCard
+          framed
+          className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-gradient-to-r from-[#A99ACD]/18 via-[#9DBCD0]/16 to-[#A8C7B7]/20 dark:from-[#2A2847] dark:via-[#223438]/75 dark:to-[#1F1E37]"
+        >
+          <div className="flex items-center gap-3.5">
+            <BadgeEmblem
+              family={dailyStatus.isGoldenDay ? 'golden_day' : dailyStatus.isPerfectDay ? 'perfect_day' : 'daily_champion'}
+              unlocked
+              size={46}
+            />
+            <div>
+              <span className="specimen-label text-dream-lavender-deep dark:text-[#9DBCD0]">
+                {formatLongDate()}
+              </span>
+              <h2 className="font-serif-display text-2xl text-midnight dark:text-[#F0EDF6] leading-tight">
+                {dailyStatus.isGoldenDay
+                  ? 'Golden Day Achieved'
+                  : dailyStatus.isPerfectDay
+                  ? 'Perfect Day — All Activities & 5 Prayers Complete'
+                  : 'Daily Champion — All 5 Activity Targets Complete'}
+              </h2>
+            </div>
+          </div>
+          <span className="font-mono text-[10.5px] sm:text-xs text-celestial-mint-deep dark:text-[#A8C7B7] shrink-0 text-right tabular-nums">
+            {dailyStatus.isGoldenDay
+              ? 'Golden Day +100 XP (one-time) · Perfect Day +75 XP (one-time) · Daily Champion +30 XP · +20 Coins today'
+              : dailyStatus.isPerfectDay
+              ? 'Perfect Day +75 XP (one-time) · Daily Champion +30 XP · +20 Coins today'
+              : 'Daily Champion: +30 XP · +20 Garden Coins today'}
+          </span>
+        </SurfaceCard>
+      )}
+
+      {showWidget('welcome') && (
       <section aria-label="Daily overview metrics" className="grid grid-cols-2 lg:grid-cols-4 gap-x-7 gap-y-5">
         <StatMetric
-          label="Blooms open"
-          value={`${habitStats.completedCount} / ${activeGoalCount}`}
-          hint={`${habitStats.percentage}% tended today`}
-          onClick={() => setRoute('garden')}
-        />
-        <StatMetric
-          label="Water poured"
-          value={`${todayWater.glasses} / ${todayWater.goalGlasses}`}
-          hint={`${todayWater.glasses * todayWater.mlPerGlass} ml recorded`}
-          onClick={() => setRoute('health')}
-        />
-        <StatMetric
-          label="Last night's rest"
-          value={latestSleep ? formatHoursMinutes(latestSleep.durationHours) : '—'}
-          hint={latestSleep ? `Quality ${latestSleep.quality} of 5` : 'Open sleep log'}
-          onClick={() => setRoute('health')}
-        />
-        <StatMetric
-          label="Open tasks"
-          value={`${todayTasks.filter((t) => !t.completed).length}`}
-          hint={`${todayTasks.filter((t) => t.completed).length} completed today`}
+          label="Daily commitments"
+          value={`${dailyStatus.activitiesDone} / ${dailyStatus.activitiesTotal}`}
+          hint={`${totalActivityMinutesToday} / ${totalActivityTargetToday}m (${overallActivityPct}%)`}
           onClick={() => setRoute('planner')}
         />
+        <StatMetric
+          label="Today's Namaj"
+          value={`${namajCount} / 5`}
+          hint={`${namajPercent}% · ${namajStreaks.current}d streak`}
+          onClick={() => setRoute('peace')}
+        />
+        <StatMetric
+          label="Profile XP"
+          value={state.forest.xp.toLocaleString()}
+          hint={`Lvl ${levelInfo.level} · ${levelInfo.title}`}
+          onClick={() => setRoute('forest')}
+        />
+        <StatMetric
+          label="Garden Coins"
+          value={state.garden.coins.toLocaleString()}
+          hint="Open My Garden"
+          onClick={() => setRoute('garden')}
+        />
       </section>
+      )}
 
-      {/* Asymmetric Two-Column Sanctuary Flow */}
-      <div className="grid lg:grid-cols-12 gap-9 lg:gap-12 items-start">
-        {/* Primary Column */}
+      {/* Main Two-Column Command Center */}
+      <div className="grid lg:grid-cols-12 gap-9 lg:gap-11 items-start">
         <div className="lg:col-span-7 space-y-10">
-          {showWidget('habits') && (
-            <section>
-              <SectionTitle
-                index="Garden"
-                title="Today's habits"
-                meta={`${habitStats.completedCount} bloomed · ${habitStats.restCount} resting`}
-                action={
-                  <button
-                    type="button"
-                    onClick={() => setRoute('garden')}
-                    className="specimen-label text-dream-lavender-deep hover:text-midnight dark:text-[#9DBCD0] dark:hover:text-[#F0EDF6] underline underline-offset-4 decoration-dream-lavender/40 cursor-pointer"
-                  >
-                    Open garden
-                  </button>
-                }
-              />
-              <div className="divide-y divide-midnight/10 dark:divide-[#F0EDF6]/10 border-b border-midnight/10 dark:border-[#F0EDF6]/10">
-                {activeHabits.slice(0, 6).map((habit) => {
-                  const done = isHabitCompletedOn(habit, todayKey);
-                  const resting = isHabitRestOn(habit, todayKey);
-                  const ratio = getHabitProgressRatio(habit, todayKey);
-                  const currentVal = habit.history[todayKey] ?? 0;
+          {/* B. Today's Planner */}
+          {showWidget('planner') && (
+          <section>
+            <SectionTitle
+              index="B. Planner"
+              title="Today's Planner"
+              meta={`${pendingTasksCount} pending · ${completedTasksCount} completed`}
+              action={
+                <button
+                  type="button"
+                  onClick={() => setRoute('planner')}
+                  className="specimen-label text-dream-lavender-deep hover:text-midnight dark:text-[#9DBCD0] underline underline-offset-4 cursor-pointer"
+                >
+                  Open planner
+                </button>
+              }
+            />
 
+            <form onSubmit={handleQuickTask} className="flex flex-wrap sm:flex-nowrap gap-2 mb-4">
+              <input
+                type="text"
+                value={quickTaskTitle}
+                onChange={(e) => setQuickTaskTitle(e.target.value)}
+                placeholder="Add a quick task for today..."
+                aria-label="Quick task title"
+                className="flex-1 min-w-[180px] rounded-lg px-3 py-2 text-xs bg-cloud-surface border border-midnight/14 dark:bg-[#17162A] dark:border-[#F0EDF6]/15 dark:text-[#F0EDF6] outline-none"
+              />
+              <input
+                type="number"
+                min={5}
+                max={720}
+                value={quickTaskMins}
+                onChange={(e) => setQuickTaskMins(e.target.value)}
+                aria-label="Task duration in minutes"
+                className="w-20 font-mono rounded-lg px-2.5 py-2 text-xs bg-cloud-surface border border-midnight/14 dark:bg-[#17162A] dark:border-[#F0EDF6]/15 dark:text-[#F0EDF6] tabular-nums"
+              />
+              <button
+                type="submit"
+                disabled={!quickTaskTitle.trim()}
+                className="inline-flex items-center gap-1 px-3.5 py-2 rounded-lg bg-midnight text-cloud-surface text-xs font-medium hover:bg-plum disabled:opacity-40 dark:bg-[#9DBCD0] dark:text-[#141326] cursor-pointer shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" /> Add
+              </button>
+            </form>
+
+            {todayTasks.length === 0 ? (
+              <p className="quote-italic text-base text-plum/80 dark:text-[#C3BFD4] py-3">
+                No tasks scheduled for today yet. Add one above or open My Planner.
+              </p>
+            ) : (
+              <ul className="divide-y divide-midnight/8 dark:divide-[#F0EDF6]/10 border-b border-midnight/10 dark:border-[#F0EDF6]/10">
+                {todayTasks.map((task) => {
+                  const overdue = Boolean(task.deadline && !task.completed && task.deadline < todayKey);
                   return (
-                    <button
-                      key={habit.id}
-                      type="button"
-                      onClick={() => toggleHabitComplete(habit.id, todayKey)}
-                      className={`group w-full flex items-center gap-4 py-3.5 px-2.5 -mx-2.5 rounded-xl text-left transition-colors duration-150 cursor-pointer ${
-                        done
-                          ? 'bg-celestial-mint/14 dark:bg-[#A8C7B7]/[0.08]'
-                          : 'hover:bg-cloud/75 dark:hover:bg-[#1F1E37]/80'
-                      }`}
-                    >
-                      <FlowerIllustration type={habit.blossom} progress={resting ? 0.5 : ratio} size={44} />
-                      <div className="min-w-0 flex-1">
-                        <p className="font-serif-display text-[20px] leading-tight truncate text-midnight dark:text-[#F0EDF6]">
-                          {habit.name}
-                        </p>
-                        <p className="text-xs text-mist-muted dark:text-[#9893B0] tabular-nums mt-0.5">
-                          {habit.category} ·{' '}
-                          {resting
-                            ? 'Rest day honored'
-                            : habit.kind === 'measurable'
-                            ? `${currentVal} / ${habit.target} ${habit.unit}`
-                            : done
-                            ? 'Bloomed today'
-                            : `+${habit.xpReward} XP`}
-                        </p>
-                      </div>
-                      <span
-                        className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
-                          done
-                            ? 'bg-midnight border-midnight text-cloud-surface dark:bg-[#A8C7B7] dark:border-[#A8C7B7] dark:text-[#141326]'
-                            : 'border-midnight/25 group-hover:border-dream-lavender-deep dark:border-[#F0EDF6]/28 dark:group-hover:border-[#9DBCD0]'
-                        }`}
-                      >
-                        {done && <Check className="w-3.5 h-3.5" />}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
-          )}
-
-          {showWidget('tasks') && (
-            <section>
-              <SectionTitle
-                index="Planner"
-                title="Today's plan"
-                meta={`${todayTasks.length} scheduled items`}
-                action={
-                  <button
-                    type="button"
-                    onClick={() => setRoute('planner')}
-                    className="specimen-label text-dream-lavender-deep hover:text-midnight dark:text-[#9DBCD0] dark:hover:text-[#F0EDF6] underline underline-offset-4 decoration-dream-lavender/40 cursor-pointer"
-                  >
-                    Open planner
-                  </button>
-                }
-              />
-              {todayTasks.length === 0 ? (
-                <p className="quote-italic text-lg text-plum/80 dark:text-[#C3BFD4] py-4">
-                  The sky is clear today. Add a quiet intention in My Planner whenever ready.
-                </p>
-              ) : (
-                <ul className="divide-y divide-midnight/8 dark:divide-[#F0EDF6]/10 border-b border-midnight/10 dark:border-[#F0EDF6]/10">
-                  {todayTasks.map((task) => (
-                    <li key={task.id} className="py-3.5 flex items-start gap-4">
-                      <span className="font-mono text-[11px] tabular-nums text-mist-muted dark:text-[#9893B0] w-16 shrink-0 pt-0.5">
-                        {task.timeBlock || 'Open'}
-                      </span>
+                    <li key={task.id} className="py-3 flex items-start gap-3">
                       <button
                         type="button"
                         onClick={() => toggleTaskComplete(task.id)}
-                        aria-label={task.completed ? `Mark '${task.title}' incomplete` : `Complete '${task.title}'`}
-                        className={`mt-0.5 w-4 h-4 rounded border flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                        aria-label={`Toggle ${task.title}`}
+                        className={`mt-0.5 w-4 h-4 rounded border flex items-center justify-center shrink-0 cursor-pointer ${
                           task.completed
                             ? 'bg-dream-lavender-deep border-dream-lavender-deep text-cloud-surface dark:bg-[#A99ACD] dark:border-[#A99ACD] dark:text-[#141326]'
-                            : 'border-midnight/25 hover:border-dream-lavender-deep dark:border-[#F0EDF6]/28'
+                            : 'border-midnight/25 dark:border-[#F0EDF6]/28'
                         }`}
                       >
                         {task.completed && <Check className="w-3 h-3" />}
                       </button>
                       <div className="min-w-0 flex-1">
-                        <p className={`text-sm font-medium ${task.completed ? 'line-through text-mist-muted dark:text-[#9893B0]' : 'text-midnight dark:text-[#F0EDF6]'}`}>
+                        <p
+                          className={`text-sm font-medium ${
+                            task.completed
+                              ? 'line-through text-mist-muted dark:text-[#9893B0]'
+                              : 'text-midnight dark:text-[#F0EDF6]'
+                          }`}
+                        >
                           {task.title}
                         </p>
-                        <p className="text-xs text-mist-muted dark:text-[#9893B0] mt-0.5 tabular-nums">
-                          {task.durationMinutes} min · {task.category} · {task.priority} priority
+                        <p className="font-mono text-[10px] text-mist-muted dark:text-[#9893B0] mt-0.5 tabular-nums">
+                          {task.durationMinutes}m · {task.priority} priority
+                          {task.deadline ? (
+                            <span className={overdue ? ' text-misty-rose-deep dark:text-[#D8A9BD]' : ''}>
+                              {' · '}{overdue ? 'Overdue ' : 'Due '}{task.deadline}
+                            </span>
+                          ) : null}
                         </p>
                       </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+          )}
+
+          {/* C. Daily Commitments (5 Default + Enabled Activities) */}
+          {showWidget('commitments') && (
+          <section>
+            <SectionTitle
+              index="C. Daily Commitments"
+              title="Activity Targets"
+              meta={`${dailyStatus.activitiesDone} / ${dailyStatus.activitiesTotal} complete · ${totalActivityMinutesToday}m / ${totalActivityTargetToday}m`}
+              action={
+                <button
+                  type="button"
+                  onClick={() => setRoute('planner')}
+                  className="specimen-label text-dream-lavender-deep hover:text-midnight dark:text-[#9DBCD0] underline underline-offset-4 cursor-pointer"
+                >
+                  Manage targets
+                </button>
+              }
+            />
+            <div className="space-y-3.5">
+              {activityRows.map((row) => {
+                const act = row.activity;
+                const coins = getActivityCoinReward(act);
+                const xp = getActivityProfileXpReward(act);
+                const badge = getActivityBadgeProgress(state, act.id);
+
+                return (
+                  <SurfaceCard key={act.id} className="p-4 space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="font-serif-display text-xl text-midnight dark:text-[#F0EDF6] leading-tight">
+                            {act.name}
+                          </h3>
+                          {row.targetMet && (
+                            <span className="font-mono text-[9.5px] uppercase px-2 py-0.5 rounded-full bg-celestial-mint/25 text-celestial-mint-deep dark:bg-[#223438] dark:text-[#A8C7B7]">
+                              Target met
+                            </span>
+                          )}
+                        </div>
+                        <p className="font-mono text-[10.5px] text-mist-muted dark:text-[#C3BFD4] mt-0.5 tabular-nums">
+                          {row.totalMinutes} / {row.targetMinutes}m ({row.progressPercent}%) · +{coins} Coins · +{xp} XP
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleStartActivityFocus(act)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-midnight text-cloud-surface text-[11px] font-medium hover:bg-plum dark:bg-[#9DBCD0] dark:text-[#141326] cursor-pointer"
+                        >
+                          <Play className="w-3 h-3" /> Focus
+                        </button>
+                        {act.supportsManualLog && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setManualActivity(act);
+                              setManualMins('30');
+                              setManualNote('');
+                              setManualError('');
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-celestial-mint-deep/40 text-[11px] font-medium text-midnight hover:bg-celestial-mint/15 dark:border-[#A8C7B7]/40 dark:text-[#F0EDF6] cursor-pointer"
+                          >
+                            <Clock className="w-3 h-3" /> +Log
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <ProgressBar
+                      value={row.progressPercent}
+                      tone={row.targetMet ? 'sage' : (act.tone ?? 'lavender')}
+                      height="h-[5px]"
+                      label={`${act.name} daily progress`}
+                    />
+
+                    {(badge.currentTier || badge.nextTier) && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[10.5px] font-mono text-mist-muted dark:text-[#9893B0] tabular-nums">
+                        <span>
+                          Badge:{' '}
+                          <strong className="text-midnight dark:text-[#F0EDF6] font-medium">
+                            {badge.currentTier ? badge.currentTier.title : 'Unranked'}
+                          </strong>
+                        </span>
+                        <span>
+                          {badge.nextTier
+                            ? `Next: ${badge.nextTier.title} (${badge.completedDays}/${badge.nextTier.daysRequired}d)`
+                            : `Mastered (${badge.completedDays}d)`}
+                        </span>
+                      </div>
+                    )}
+                  </SurfaceCard>
+                );
+              })}
+            </div>
+          </section>
+          )}
+
+          {/* D. Today's Namaj */}
+          {showWidget('namaj') && (
+          <section>
+            <SectionTitle
+              index="D. Stillness & Devotion"
+              title="Today's Namaj"
+              meta={`${namajCount}/5 completed (${namajPercent}%) · ${namajStreaks.current}d streak${nextNamajMilestone ? ` · Next milestone ${nextNamajMilestone}` : ''}`}
+              action={
+                <button
+                  type="button"
+                  onClick={() => setRoute('peace')}
+                  className="specimen-label text-dream-lavender-deep hover:text-midnight dark:text-[#9DBCD0] underline underline-offset-4 cursor-pointer"
+                >
+                  Open My Peace
+                </button>
+              }
+            />
+            <SurfaceCard className="p-5 space-y-4">
+              <ProgressBar
+                value={namajPercent}
+                tone={namajCount === 5 ? 'sage' : 'lavender'}
+                height="h-[5px]"
+              />
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                {PRAYER_ORDER.map((prayer) => {
+                  const done = todayPrayers[prayer];
+                  const Icon = PRAYER_ICONS[prayer];
+                  return (
+                    <button
+                      key={prayer}
+                      type="button"
+                      onClick={() => togglePrayer(todayKey, prayer)}
+                      aria-pressed={done}
+                      className={`rounded-xl border px-3 py-3 text-left transition-colors cursor-pointer flex items-center justify-between gap-2 ${
+                        done
+                          ? 'bg-dream-lavender/22 border-dream-lavender-deep/45 dark:bg-[#2A2847] dark:border-[#9DBCD0]/45'
+                          : 'bg-cloud-canvas/70 border-midnight/12 hover:border-dream-lavender-deep/35 dark:bg-[#17162A] dark:border-[#F0EDF6]/12'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Icon className="w-3.5 h-3.5 text-dream-lavender-deep dark:text-[#9DBCD0] shrink-0" />
+                        <span className="font-serif-display text-base text-midnight dark:text-[#F0EDF6] truncate">
+                          {PRAYER_LABELS[prayer]}
+                        </span>
+                      </div>
+                      <span
+                        className={`w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                          done
+                            ? 'bg-midnight border-midnight text-cloud-surface dark:bg-[#9DBCD0] dark:border-[#9DBCD0] dark:text-[#141326]'
+                            : 'border-midnight/25 dark:border-[#F0EDF6]/25'
+                        }`}
+                      >
+                        {done && <Check className="w-2.5 h-2.5" />}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </SurfaceCard>
+          </section>
+          )}
+        </div>
+
+        {/* Secondary Column: Focus Center, Achievement Showcase, Upcoming Events & Goals */}
+        <aside className="lg:col-span-5 space-y-9">
+          {/* E. Focus Center */}
+          {showWidget('focus') && (
+          <section ref={focusCenterRef}>
+            <SectionTitle
+              index="E. Focus Center"
+              title="Celestial Timer"
+              meta="Pomodoro & Stopwatch linked to activities"
+            />
+            <FocusTimerCard />
+          </section>
+          )}
+
+          {/* F. Achievement Showcase */}
+          {showWidget('achievements') && (
+          <section className="space-y-4">
+            <SectionTitle
+              index="F. Artifacts"
+              title="Achievement Showcase"
+              meta={`${state.forest.achievements.filter((a) => a.unlocked).length} unlocked`}
+              action={
+                <button
+                  type="button"
+                  onClick={() => setRoute('forest')}
+                  className="specimen-label text-dream-lavender-deep hover:text-midnight dark:text-[#9DBCD0] underline underline-offset-4 cursor-pointer"
+                >
+                  View All Achievements
+                </button>
+              }
+            />
+
+            <div className="grid grid-cols-2 gap-3">
+              <SurfaceCard className="p-3.5 flex items-center gap-2.5">
+                <Award className="w-4 h-4 text-dream-lavender-deep dark:text-[#9DBCD0] shrink-0" />
+                <div>
+                  <p className="specimen-label text-[9px] text-mist-muted dark:text-[#9893B0]">Profile XP</p>
+                  <p className="font-serif-display text-xl text-midnight dark:text-[#F0EDF6] tabular-nums">
+                    {state.forest.xp.toLocaleString()}
+                  </p>
+                </div>
+              </SurfaceCard>
+              <SurfaceCard className="p-3.5 flex items-center gap-2.5">
+                <Coins className="w-4 h-4 text-[#9E7B3B] dark:text-[#F5E6BE] shrink-0" />
+                <div>
+                  <p className="specimen-label text-[9px] text-mist-muted dark:text-[#9893B0]">Garden Coins</p>
+                  <p className="font-serif-display text-xl text-midnight dark:text-[#F0EDF6] tabular-nums">
+                    {state.garden.coins.toLocaleString()}
+                  </p>
+                </div>
+              </SurfaceCard>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+              <div className="rounded-xl border border-midnight/12 dark:border-[#F0EDF6]/14 p-3 flex items-center gap-2.5 bg-cloud-surface dark:bg-[#1F1E37]">
+                <BadgeEmblem family="daily_champion" unlocked={dailyStatus.isDailyChampion} size={32} />
+                <div>
+                  <p className="font-medium text-midnight dark:text-[#F0EDF6]">Daily Champion</p>
+                  <p className="font-mono text-[10px] text-mist-muted dark:text-[#9893B0]">
+                    {dailyStatus.isDailyChampion ? 'Done today · +30 XP · +20 Coins' : `${dailyStatus.activitiesDone}/${dailyStatus.activitiesTotal} activities · daily bonus`}
+                  </p>
+                </div>
+              </div>
+              <div className="rounded-xl border border-midnight/12 dark:border-[#F0EDF6]/14 p-3 flex items-center gap-2.5 bg-cloud-surface dark:bg-[#1F1E37]">
+                <BadgeEmblem family="perfect_day" unlocked={dailyStatus.isPerfectDay} size={32} />
+                <div>
+                  <p className="font-medium text-midnight dark:text-[#F0EDF6]">Perfect Day</p>
+                  <p className="font-mono text-[10px] text-mist-muted dark:text-[#9893B0]">
+                    {dailyStatus.isPerfectDay ? 'Unlocked today · +75 XP once' : `${namajCount}/5 Namaj · one-time +75 XP`}
+                  </p>
+                </div>
+              </div>
+              <div className="rounded-xl border border-midnight/12 dark:border-[#F0EDF6]/14 p-3 flex items-center gap-2.5 bg-cloud-surface dark:bg-[#1F1E37]">
+                <BadgeEmblem family="golden_day" unlocked={dailyStatus.isGoldenDay} size={32} />
+                <div>
+                  <p className="font-medium text-midnight dark:text-[#F0EDF6]">Golden Day</p>
+                  <p className="font-mono text-[10px] text-mist-muted dark:text-[#9893B0]">
+                    {dailyStatus.isGoldenDay ? 'Unlocked today · +100 XP once' : 'Perfect Day + reflection/task · +100 XP'}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <p className="text-[11px] leading-relaxed text-mist-muted dark:text-[#9893B0]">
+              Golden Day = Perfect Day plus a Journal/Diary reflection or a completed Planner task on the same local date.
+              Daily Champion and Perfect Day count only your enabled, non-archived default commitments (disabled or archived defaults are excused; custom activities do not count).
+              Daily Champion repeats daily (+30 XP, +20 Coins); Perfect Day (+75 XP) and Golden Day (+100 XP) are one-time achievements.
+            </p>
+
+            {(recentUnlocked.length > 0 || nextBadges.length > 0) && (
+              <div className="space-y-2.5">
+                {[...recentUnlocked.slice(0, 2), ...nextBadges.slice(0, 2)].map((ev) => {
+                  const saved = achById.get(ev.id);
+                  return (
+                    <CollectibleBadgeCard
+                      key={ev.id}
+                      id={ev.id}
+                      title={ev.title}
+                      description={ev.description}
+                      unlocked={Boolean(saved?.unlocked)}
+                      unlockedDate={saved?.unlockedDate}
+                      current={ev.current}
+                      target={ev.target}
+                      xpBonus={ev.xpBonus}
+                    />
+                  );
+                })}
+              </div>
+            )}
+          </section>
+          )}
+
+          {/* G. Upcoming Events & Goals */}
+          {showWidget('horizon') && (
+          <section className="space-y-6">
+            <div>
+              <SectionTitle
+                index="G. Horizon"
+                title="Upcoming Events"
+                action={
+                  <button
+                    type="button"
+                    onClick={() => setRoute('calendar')}
+                    className="specimen-label text-dream-lavender-deep hover:text-midnight dark:text-[#9DBCD0] underline underline-offset-4 cursor-pointer"
+                  >
+                    Calendar
+                  </button>
+                }
+              />
+              {upcomingEvents.length === 0 ? (
+                <p className="text-xs text-mist-muted dark:text-[#9893B0]">No upcoming events scheduled.</p>
+              ) : (
+                <ul className="divide-y divide-midnight/10 dark:divide-[#F0EDF6]/10 border-b border-midnight/10 dark:border-[#F0EDF6]/10">
+                  {upcomingEvents.map((ev) => (
+                    <li key={ev.id} className="py-2.5 flex items-baseline justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-sm text-midnight dark:text-[#F0EDF6] truncate">{ev.title}</p>
+                        <p className="text-[11px] text-mist-muted dark:text-[#9893B0]">{ev.category}</p>
+                      </div>
+                      <span className="font-mono text-[10.5px] tabular-nums text-mist-muted dark:text-[#9DBCD0] shrink-0">
+                        {ev.date.slice(5)} · {ev.startTime}
+                      </span>
                     </li>
                   ))}
                 </ul>
               )}
-            </section>
-          )}
+            </div>
 
-          {showWidget('consistency') && (
-            <section>
+            <div>
               <SectionTitle
-                index="Growth"
-                title="Weekly rhythm"
-                meta="Completion rate across the past seven days"
-                action={
-                  <button
-                    type="button"
-                    onClick={() => setRoute('growth')}
-                    className="specimen-label text-dream-lavender-deep hover:text-midnight dark:text-[#9DBCD0] dark:hover:text-[#F0EDF6] underline underline-offset-4 decoration-dream-lavender/40 cursor-pointer"
-                  >
-                    Full view
-                  </button>
-                }
-              />
-              <SurfaceCard className="p-5">
-                <div className="h-[220px] w-full">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <AreaChart data={weeklySeries} margin={{ top: 10, right: 12, left: -24, bottom: 0 }}>
-                      <defs>
-                        <linearGradient id="dreamRhythmFill" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="5%" stopColor="#9DBCD0" stopOpacity={0.42} />
-                          <stop offset="95%" stopColor="#A99ACD" stopOpacity={0.04} />
-                        </linearGradient>
-                      </defs>
-                      <CartesianGrid stroke="rgba(157,188,208,0.16)" vertical={false} strokeDasharray="3 3" />
-                      <XAxis dataKey="day" tick={{ fontSize: 11, fill: '#7E7A96' }} axisLine={false} tickLine={false} />
-                      <YAxis domain={[0, 100]} tick={{ fontSize: 11, fill: '#7E7A96' }} axisLine={false} tickLine={false} />
-                      <Tooltip formatter={(val: unknown) => [`${val}%`, 'Completion']} />
-                      <Area
-                        type="monotone"
-                        dataKey="rate"
-                        stroke="#6D5D9B"
-                        strokeWidth={2}
-                        fill="url(#dreamRhythmFill)"
-                        activeDot={{ r: 4.5, fill: '#9DBCD0', stroke: '#25243F', strokeWidth: 1.5 }}
-                      />
-                    </AreaChart>
-                  </ResponsiveContainer>
-                </div>
-              </SurfaceCard>
-            </section>
-          )}
-        </div>
-
-        {/* Right Reflective Column */}
-        <aside className="lg:col-span-5 space-y-9">
-          {showWidget('journal') && (
-            <SurfaceCard framed className="relative p-6 overflow-hidden">
-              <CornerSprig className="absolute top-2 right-2 w-10 h-10 opacity-75" />
-              <div className="relative z-10 flex items-start justify-between gap-3 pr-9 mb-4">
-                <div>
-                  <span className="specimen-label text-dream-lavender-deep dark:text-[#9DBCD0]">Dream note</span>
-                  <h2 className="font-serif-display text-2xl text-midnight dark:text-[#F0EDF6] mt-0.5">
-                    Quick reflection
-                  </h2>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setRoute('journal')}
-                  className="specimen-label text-mist-muted hover:text-midnight dark:text-[#C3BFD4] dark:hover:text-[#F0EDF6] underline underline-offset-4 cursor-pointer pt-1 shrink-0"
-                >
-                  Diary
-                </button>
-              </div>
-              <form onSubmit={handleQuickJournal} className="space-y-4">
-                <div className="flex items-center gap-4 border-b border-midnight/12 dark:border-[#F0EDF6]/12 pb-2 overflow-x-auto">
-                  {(['rough', 'low', 'okay', 'good', 'great'] as MoodType[]).map((mood) => {
-                    const active = quickMood === mood;
-                    return (
-                      <button
-                        key={mood}
-                        type="button"
-                        onClick={() => setQuickMood(mood)}
-                        className={`text-xs whitespace-nowrap pb-1 -mb-[9px] border-b-2 transition-colors cursor-pointer ${
-                          active
-                            ? 'border-misty-rose-deep text-midnight font-semibold dark:border-[#D8A9BD] dark:text-[#F0EDF6]'
-                            : 'border-transparent text-mist-muted hover:text-midnight dark:text-[#9893B0]'
-                        }`}
-                      >
-                        {MOOD_LABELS[mood]}
-                      </button>
-                    );
-                  })}
-                </div>
-                <textarea
-                  value={quickNote}
-                  onChange={(e) => setQuickNote(e.target.value)}
-                  rows={3}
-                  placeholder="Write one honest sentence about how today feels..."
-                  className="w-full p-2 text-sm paper-ruled bg-transparent border-b border-midnight/16 focus:border-dream-lavender-deep outline-none resize-none text-midnight placeholder:text-mist-muted/70 dark:border-[#F0EDF6]/18 dark:focus:border-[#9DBCD0] dark:text-[#F0EDF6]"
-                />
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-[10px] tracking-[0.08em] uppercase text-mist-muted dark:text-[#9893B0]">
-                    Stored locally
-                  </span>
-                  <button
-                    type="submit"
-                    disabled={!quickNote.trim()}
-                    className="px-4 py-2 rounded-lg bg-midnight text-cloud-surface text-xs font-medium hover:bg-plum disabled:opacity-40 dark:bg-[#9DBCD0] dark:text-[#141326] transition-colors cursor-pointer"
-                  >
-                    Save note
-                  </button>
-                </div>
-              </form>
-            </SurfaceCard>
-          )}
-
-          {showWidget('water') && (
-            <section>
-              <SectionTitle
-                index="Wellbeing"
-                title="Hydration & rest"
-                action={
-                  <button
-                    type="button"
-                    onClick={() => setRoute('health')}
-                    className="specimen-label text-dream-lavender-deep hover:text-midnight dark:text-[#9DBCD0] underline underline-offset-4 cursor-pointer"
-                  >
-                    My Health
-                  </button>
-                }
-              />
-              <div className="space-y-4">
-                <div className="flex items-center justify-between gap-4">
-                  <div className="flex items-center gap-3">
-                    <Droplets className="w-4 h-4 text-moonlit-deep dark:text-[#9DBCD0] shrink-0" />
-                    <div>
-                      <p className="text-sm font-medium text-midnight dark:text-[#F0EDF6] tabular-nums">
-                        {todayWater.glasses} of {todayWater.goalGlasses} glasses
-                      </p>
-                      <p className="text-xs text-mist-muted dark:text-[#9893B0] tabular-nums">
-                        {todayWater.glasses * todayWater.mlPerGlass} ml recorded
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => pourWaterGlass()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-midnight/18 text-xs font-medium text-midnight hover:bg-cloud dark:border-[#9DBCD0]/35 dark:text-[#F0EDF6] dark:hover:bg-[#2A2847] whitespace-nowrap cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    Pour a glass
-                  </button>
-                </div>
-                <ProgressBar value={(todayWater.glasses / Math.max(1, todayWater.goalGlasses)) * 100} tone="honey" />
-
-                {showWidget('sleep') && latestSleep && (
-                  <div className="pt-4 border-t border-midnight/10 dark:border-[#F0EDF6]/10 flex items-center gap-3">
-                    <Moon className="w-4 h-4 text-dream-lavender-deep dark:text-[#A99ACD] shrink-0" />
-                    <div>
-                      <p className="text-sm font-medium text-midnight dark:text-[#F0EDF6] tabular-nums">
-                        {formatHoursMinutes(latestSleep.durationHours)} sleep
-                      </p>
-                      <p className="text-xs text-mist-muted dark:text-[#9893B0] font-mono tabular-nums">
-                        {latestSleep.bedtime} → {latestSleep.wakeTime} · Quality {latestSleep.quality}/5
-                      </p>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </section>
-          )}
-
-          {showWidget('goals') && (
-            <section>
-              <SectionTitle
-                index="Horizon"
-                title="Goal progress"
+                title="Goal Progress"
                 action={
                   <button
                     type="button"
@@ -470,9 +709,10 @@ export function HomePage() {
                   </button>
                 }
               />
-              <div className="space-y-4">
-                {state.goals.slice(0, 3).map((goal, idx) => {
-                  const progress = calculateGoalProgress(goal);
+              <div className="space-y-3.5">
+                {activeGoals.map((goal, idx) => {
+                  const linked = getLinkedTasksForGoal(goal, state.tasks);
+                  const progress = calculateDerivedGoalProgress(goal, linked);
                   const tones: ('sage' | 'lavender' | 'blush')[] = ['sage', 'lavender', 'blush'];
                   return (
                     <div key={goal.id} className="space-y-1.5">
@@ -489,58 +729,76 @@ export function HomePage() {
                   );
                 })}
               </div>
-            </section>
-          )}
-
-          <section>
-            <SectionTitle
-              index="Calendar"
-              title="Upcoming moments"
-              action={
-                <button
-                  type="button"
-                  onClick={() => setRoute('calendar')}
-                  className="specimen-label text-dream-lavender-deep hover:text-midnight dark:text-[#9DBCD0] underline underline-offset-4 cursor-pointer"
-                >
-                  Open calendar
-                </button>
-              }
-            />
-            <ul className="divide-y divide-midnight/10 dark:divide-[#F0EDF6]/10 border-b border-midnight/10 dark:border-[#F0EDF6]/10">
-              {upcomingEvents.map((ev) => (
-                <li key={ev.id} className="py-2.5 flex items-baseline justify-between gap-3">
-                  <div className="min-w-0">
-                    <p className="text-sm text-midnight dark:text-[#F0EDF6] truncate">{ev.title}</p>
-                    <p className="text-[11px] text-mist-muted dark:text-[#9893B0]">{ev.category}</p>
-                  </div>
-                  <span className="font-mono text-[10.5px] tabular-nums text-mist-muted dark:text-[#9DBCD0] shrink-0">
-                    {ev.date.slice(5)} · {ev.startTime}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </section>
-
-          <section>
-            <SectionTitle title="Life balance" meta="Current rhythm across your realms" />
-            <div className="h-[220px] w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <RadarChart data={lifeBalance}>
-                  <PolarGrid stroke="rgba(157,188,208,0.24)" />
-                  <PolarAngleAxis dataKey="subject" tick={{ fontSize: 11, fill: '#7E7A96' }} />
-                  <Radar name="Balance" dataKey="score" stroke="#6D5D9B" strokeWidth={1.8} fill="#A99ACD" fillOpacity={0.32} />
-                </RadarChart>
-              </ResponsiveContainer>
             </div>
           </section>
+          )}
         </aside>
       </div>
 
       <BotanicalRule className="pt-2" />
       <p className="text-center quote-italic text-sm text-mist-muted dark:text-[#9893B0]">
-        “Every small kindness toward yourself builds a gentler horizon.”
+        “Grow gently. Live fully.”
       </p>
 
+      {/* Quick Manual Log Modal for Walking / Workout */}
+      <ModalDialog
+        open={Boolean(manualActivity)}
+        onClose={() => setManualActivity(null)}
+        title={`Log ${manualActivity?.name ?? 'activity'}`}
+        description={`Recorded separately from Focus Timer sessions on ${todayKey}.`}
+        size="sm"
+      >
+        <form onSubmit={handleSaveManual} className="space-y-4">
+          {manualError && (
+            <p className="text-xs text-misty-rose-deep dark:text-[#D8A9BD] border border-misty-rose-deep/35 bg-misty-rose/15 px-3 py-2 rounded-lg">
+              {manualError}
+            </p>
+          )}
+          <div>
+            <label className="block specimen-label text-ink-muted dark:text-[#C3BFD4] mb-1">
+              Duration (minutes)
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={1440}
+              step={1}
+              value={manualMins}
+              onChange={(e) => setManualMins(e.target.value)}
+              className="w-full font-mono rounded-lg px-3 py-2 text-sm bg-cloud-canvas border border-midnight/15 dark:bg-[#17162A] dark:border-[#F0EDF6]/15 dark:text-[#F0EDF6] tabular-nums"
+            />
+          </div>
+          <div>
+            <label className="block specimen-label text-ink-muted dark:text-[#C3BFD4] mb-1">
+              Note (optional)
+            </label>
+            <input
+              type="text"
+              value={manualNote}
+              onChange={(e) => setManualNote(e.target.value)}
+              placeholder="e.g. Evening walk"
+              className="w-full rounded-lg px-3 py-2 text-sm bg-cloud-canvas border border-midnight/15 dark:bg-[#17162A] dark:border-[#F0EDF6]/15 dark:text-[#F0EDF6] outline-none"
+            />
+          </div>
+          <div className="flex justify-end gap-3 pt-3 border-t border-midnight/10 dark:border-[#F0EDF6]/10">
+            <button
+              type="button"
+              onClick={() => setManualActivity(null)}
+              className="px-4 py-2 rounded-lg border border-midnight/18 text-xs text-midnight dark:border-[#F0EDF6]/18 dark:text-[#F0EDF6] cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="px-5 py-2 rounded-lg text-xs bg-midnight text-cloud dark:bg-[#9DBCD0] dark:text-[#141326] cursor-pointer"
+            >
+              Save log
+            </button>
+          </div>
+        </form>
+      </ModalDialog>
+
+      {/* Arrange View — restore widget customization backed by hiddenWidgets */}
       <ModalDialog
         open={customizeOpen}
         onClose={() => setCustomizeOpen(false)}
@@ -550,13 +808,13 @@ export function HomePage() {
       >
         <div className="divide-y divide-midnight/10 dark:divide-[#F0EDF6]/10">
           {[
-            { id: 'habits', label: "Today's habits" },
-            { id: 'tasks', label: "Today's plan" },
-            { id: 'consistency', label: 'Weekly rhythm chart' },
-            { id: 'water', label: 'Hydration & rest' },
-            { id: 'sleep', label: 'Sleep summary inside hydration' },
-            { id: 'journal', label: 'Quick reflection note' },
-            { id: 'goals', label: 'Goal progress' },
+            { id: 'welcome', label: 'Welcome & overview metrics' },
+            { id: 'planner', label: "Today's planner" },
+            { id: 'commitments', label: 'Daily commitments (activity targets)' },
+            { id: 'namaj', label: "Today's Namaj" },
+            { id: 'focus', label: 'Focus center timer' },
+            { id: 'achievements', label: 'Achievement showcase' },
+            { id: 'horizon', label: 'Upcoming events & goals' },
           ].map((w) => {
             const visible = showWidget(w.id);
             return (

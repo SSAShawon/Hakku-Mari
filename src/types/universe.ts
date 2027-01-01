@@ -412,6 +412,12 @@ export interface NamajDayLog {
 
 export type ActivityTone = 'sage' | 'blush' | 'lavender' | 'honey' | 'forest';
 
+export interface ActivityTargetHistoryEntry {
+  /** Local calendar date YYYY-MM-DD from which this daily target applies */
+  effectiveFrom: string;
+  dailyTargetMinutes: number;
+}
+
 export interface ActivityTarget {
   id: string;
   name: string;
@@ -425,6 +431,8 @@ export interface ActivityTarget {
   supportsManualLog?: boolean;
   createdAt: string;
   archived: boolean;
+  /** Optional effective-date history so historical days keep their original target */
+  targetHistory?: ActivityTargetHistoryEntry[];
 }
 
 export interface ManualActivityLog {
@@ -588,6 +596,8 @@ export interface UniverseState {
     xp: number;
     rewardHistory: RewardEntry[];
     achievements: Achievement[];
+    /** Durable Profile XP idempotency keys (survives reward-history trimming) */
+    claimedXpKeys?: Record<string, string>;
     decorations: ForestDecoration[];
     collectedFlowers: BlossomType[];
   };

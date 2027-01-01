@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
 import { Pause, Play, RotateCcw } from 'lucide-react';
 import { useUniverse } from '../hooks/useUniverse';
-import { DREAMSCAPE_LAKE_PEACE } from '../mockData/initialState';
+import { DREAMSCAPE_LAKE_PEACE } from '../constants/images';
 import type { PeaceSession } from '../types/universe';
 import { NamajTrackerPanel } from '../components/peace/NamajTrackerPanel';
 import {

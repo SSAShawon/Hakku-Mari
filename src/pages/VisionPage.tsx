@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Check, Edit3, Plus, Trash2 } from 'lucide-react';
 import { useUniverse } from '../hooks/useUniverse';
-import { DREAMSCAPE_VISION_ISLAND } from '../mockData/initialState';
+import { DREAMSCAPE_VISION_ISLAND } from '../constants/images';
 import type { VisionItem } from '../types/universe';
 import {
   BotanicalRule,

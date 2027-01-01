@@ -4,7 +4,7 @@ import { defaultLocalRepository, WORKSPACE_STORAGE_KEY } from './repository';
 
 export { CURRENT_STATE_VERSION, WORKSPACE_STORAGE_KEY };
 
-export function loadUniverseState(fallback: () => UniverseState): UniverseState {
+export function loadUniverseState(fallback?: () => UniverseState): UniverseState {
   return defaultLocalRepository.load(fallback);
 }
 

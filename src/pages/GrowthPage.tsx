@@ -494,7 +494,7 @@ export function GrowthPage() {
               { label: 'Average sleep', value: avgSleep === '—' ? '—' : `${avgSleep}h`, note: `${state.sleepLogs.length} nights recorded` },
               { label: 'Reading & study', value: `${totalPagesRead}p`, note: `${totalStudyMins} study minutes` },
               { label: 'Saved focus sessions', value: String(state.focusSessions.length), note: 'Timestamp verified' },
-              { label: 'Net demo reserve', value: formatMoney(financeTotals.balanceBdt, currency), note: `${currency} demonstration` },
+              { label: 'Net reserve', value: formatMoney(financeTotals.balanceBdt, currency), note: `${currency} ledger balance` },
             ].map((m) => (
               <div key={m.label} className="py-5 px-4 first:lg:pl-0 last:lg:pr-0">
                 <span className="block specimen-label text-mist-muted dark:text-[#9893B0]">{m.label}</span>
@@ -525,7 +525,7 @@ export function GrowthPage() {
             </div>
 
             <div className="lg:col-span-6">
-              <SectionTitle index="Overview" title="Financial balance" meta={`Demo values in ${currency}`} />
+              <SectionTitle index="Overview" title="Financial balance" meta={`Recorded values in ${currency}`} />
               <SurfaceCard className="p-5">
                 <div className="h-[260px]">
                   <ResponsiveContainer width="100%" height="100%">

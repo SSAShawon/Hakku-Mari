@@ -23,6 +23,7 @@ import {
   SegmentedTabs,
   SurfaceCard,
 } from '../components/ui/BotanicalUI';
+import { CollectibleBadgeCard } from '../components/ui/BadgeEmblem';
 
 const ForestScene3D = lazy(() =>
   import('../components/forest/ForestScene3D').then((m) => ({ default: m.ForestScene3D }))
@@ -189,42 +190,18 @@ export function ForestPage() {
             {visibleAchievements.map((ev) => {
               const saved = achStateById.get(ev.id);
               const unlocked = Boolean(saved?.unlocked);
-              const Icon = ACH_ICONS[ev.icon] ?? Award;
-              const pct = ev.target > 0 ? Math.min(100, Math.round((ev.current / ev.target) * 100)) : 0;
               return (
-                <div
+                <CollectibleBadgeCard
                   key={ev.id}
-                  className={`p-4 rounded-xl border transition-colors ${
-                    unlocked
-                      ? 'bg-cloud-surface border-midnight/15 dark:bg-[#1F1E37] dark:border-[#9DBCD0]/38'
-                      : 'bg-cloud/45 border-dashed border-midnight/14 dark:bg-[#1A1930] dark:border-[#F0EDF6]/14'
-                  }`}
-                >
-                  <div className="flex items-start gap-3">
-                    <div className="w-8 h-8 rounded-lg border border-dream-lavender/35 dark:border-[#9DBCD0]/35 flex items-center justify-center text-dream-lavender-deep dark:text-[#9DBCD0] shrink-0">
-                      <Icon className="w-4 h-4" />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <p className="font-mono text-[9.5px] tracking-[0.1em] uppercase text-lavender-deep dark:text-[#9DBCD0]">
-                        {ev.category}
-                      </p>
-                      <p className="font-serif-display text-lg text-midnight dark:text-[#F0EDF6] leading-tight">
-                        {ev.title}
-                      </p>
-                      <p className="text-xs text-plum/85 dark:text-[#C3BFD4] mt-1 leading-snug">
-                        {ev.description}
-                      </p>
-                      <div className="mt-2.5 space-y-1">
-                        <ProgressBar value={unlocked ? 100 : pct} tone={unlocked ? 'sage' : 'lavender'} height="h-[3px]" />
-                        <p className="font-mono text-[10px] tracking-[0.06em] uppercase text-mist-muted dark:text-[#9893B0] tabular-nums">
-                          {unlocked
-                            ? `Unlocked ${saved?.unlockedDate ?? ''} · +${ev.xpBonus} XP`
-                            : `${ev.current} / ${ev.target} · +${ev.xpBonus} XP`}
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                </div>
+                  id={ev.id}
+                  title={ev.title}
+                  description={ev.description}
+                  unlocked={unlocked}
+                  unlockedDate={saved?.unlockedDate}
+                  current={ev.current}
+                  target={ev.target}
+                  xpBonus={ev.xpBonus}
+                />
               );
             })}
           </div>

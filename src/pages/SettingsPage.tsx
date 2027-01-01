@@ -20,11 +20,13 @@ export function SettingsPage() {
     persistenceStatus,
     lastSavedAt,
     persistenceError,
+    storageMode,
     updateSettings,
-    resetDemoData,
+    resetWorkspaceData,
     importUniverseState,
     pushToast,
   } = useUniverse();
+  const isCloud = storageMode === 'cloud';
   const [confirmReset, setConfirmReset] = useState(false);
   const [importReport, setImportReport] = useState<ImportValidationResult | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -50,14 +52,25 @@ export function SettingsPage() {
     }
   };
 
-  const persistenceText =
-    persistenceStatus === 'error'
-      ? `Storage error: ${persistenceError ?? 'Unable to save locally.'}`
+  const savedTime = lastSavedAt
+    ? new Date(lastSavedAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })
+    : null;
+
+  const persistenceText = isCloud
+    ? persistenceStatus === 'error'
+      ? `Sync error: ${persistenceError ?? 'Unable to sync with the workspace server.'}`
       : persistenceStatus === 'saving'
-      ? 'Saving changes to local browser archive...'
-      : lastSavedAt
-      ? `Local browser archive · Saved ${new Date(lastSavedAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })}`
-      : 'Local browser archive · Ready';
+      ? 'Saving changes to your workspace...'
+      : savedTime
+      ? `Cloud workspace · Saved ${savedTime}`
+      : 'Cloud workspace · Connected'
+    : persistenceStatus === 'error'
+    ? `Storage error: ${persistenceError ?? 'Unable to save locally.'}`
+    : persistenceStatus === 'saving'
+    ? 'Saving changes to local browser archive...'
+    : savedTime
+    ? `Local browser archive · Saved ${savedTime}`
+    : 'Local browser archive · Ready';
 
   return (
     <div className="space-y-10 md:space-y-12 max-w-3xl">
@@ -65,7 +78,11 @@ export function SettingsPage() {
         folio="Preferences"
         eyebrow="Dreamscape settings"
         title="Settings"
-        subtitle="Configure your greeting, daylight or moonlit lighting, seasonal sky islands, and local browser archive."
+        subtitle={
+          isCloud
+            ? 'Configure your greeting, daylight or moonlit lighting, seasonal sky islands, and cloud workspace export or reset.'
+            : 'Configure your greeting, daylight or moonlit lighting, seasonal sky islands, and local browser archive.'
+        }
       />
 
       {/* Profile Definition Rows */}
@@ -226,9 +243,9 @@ export function SettingsPage() {
         </div>
       </section>
 
-      {/* Notification Preferences (UI/Demo only) */}
+      {/* Notification Preferences (stored preferences only) */}
       <section>
-        <SectionTitle index="IV. Notices" title="Gentle reminders" meta="Demonstration UI toggles only — no external emails or push services are connected" />
+        <SectionTitle index="IV. Notices" title="Gentle reminders" meta="Stored preferences only — no external emails or push services are connected" />
         <div className="divide-y divide-midnight/10 dark:divide-[#F0EDF6]/10 border-b border-midnight/12 dark:border-[#F0EDF6]/12">
           {(
             [
@@ -255,12 +272,16 @@ export function SettingsPage() {
         </div>
       </section>
 
-      {/* Local Archive Storage */}
+      {/* Workspace Archive */}
       <section className="space-y-4">
         <SectionTitle
           index="V. Archive"
-          title="Local browser storage"
-          meta={`Schema v${CURRENT_STATE_VERSION} · No external backend or cloud database is connected yet.`}
+          title={isCloud ? 'Cloud workspace archive' : 'Local browser storage'}
+          meta={
+            isCloud
+              ? `Schema v${CURRENT_STATE_VERSION} · Changes are saved to your private MongoDB workspace.`
+              : `Schema v${CURRENT_STATE_VERSION} · Changes are saved only in this browser.`
+          }
         />
         <p
           data-testid="persistence-status-readout"
@@ -305,7 +326,7 @@ export function SettingsPage() {
             className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-rose-deep/40 text-rose-deep text-xs font-medium hover:bg-misty-rose/15 dark:border-[#D8A9BD]/40 dark:text-[#D8A9BD] cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
-            Reset demo data
+            {isCloud ? 'Reset workspace' : 'Reset local archive'}
           </button>
         </div>
 
@@ -320,7 +341,11 @@ export function SettingsPage() {
           >
             {importReport.ok ? (
               <>
-                <p className="font-medium">Backup validated &amp; restored (Schema v{CURRENT_STATE_VERSION})</p>
+                <p className="font-medium">
+                  {isCloud
+                    ? `Backup validated & queued for workspace restore (Schema v${CURRENT_STATE_VERSION})`
+                    : `Backup validated & restored (Schema v${CURRENT_STATE_VERSION})`}
+                </p>
                 <p className="font-mono text-[11px] opacity-85 tabular-nums">
                   {importReport.stats.habits} habits · {importReport.stats.tasks} tasks · {importReport.stats.focusSessions} focus sessions · {importReport.stats.goals} goals · {importReport.stats.journalEntries} journal · {importReport.stats.diaryPages} diary
                 </p>
@@ -340,7 +365,7 @@ export function SettingsPage() {
         )}
       </section>
 
-      {readPreV4BackupRaw() && (
+      {!isCloud && readPreV4BackupRaw() && (
         <section className="rounded-xl border border-dream-lavender-deep/35 bg-dream-lavender/10 dark:border-[#9DBCD0]/35 dark:bg-[#2A2847]/60 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="space-y-0.5">
             <p className="font-medium text-xs text-midnight dark:text-[#F0EDF6]">
@@ -380,10 +405,14 @@ export function SettingsPage() {
       <ConfirmDialog
         open={confirmReset}
         onClose={() => setConfirmReset(false)}
-        onConfirm={resetDemoData}
-        title="Reset demonstration archive?"
-        message="This will clear your local edits and restore the original sample edition for Shawon."
-        confirmLabel="Reset archive"
+        onConfirm={resetWorkspaceData}
+        title={isCloud ? 'Reset cloud workspace?' : 'Reset local archive?'}
+        message={
+          isCloud
+            ? 'This will replace your cloud workspace with a clean, empty workspace: default settings, 5 Activity Targets, and the starter Garden (75 Coins, 0 XP). This cannot be undone.'
+            : 'This will replace this browser archive with a clean, empty workspace: default settings, 5 Activity Targets, and the starter Garden (75 Coins, 0 XP). This cannot be undone.'
+        }
+        confirmLabel={isCloud ? 'Reset workspace' : 'Reset local archive'}
       />
     </div>
   );
