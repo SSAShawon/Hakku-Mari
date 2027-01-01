@@ -5,7 +5,6 @@ import { getOffsetDateKey, isHabitCompletedOn } from '../services/calculations';
 import { isHabitScheduledOn } from '../services/metrics';
 import { formatDurationCompact } from '../services/timer';
 import type { PriorityType, TaskItem } from '../types/universe';
-import { FocusTimerCard } from '../components/planner/FocusTimerCard';
 import { ActivityTargetsPanel } from '../components/planner/ActivityTargetsPanel';
 import {
   ConfirmDialog,
@@ -477,10 +476,8 @@ export function PlannerPage() {
           )}
         </div>
 
-        {/* Advanced Focus Timer & Upcoming */}
+        {/* Upcoming */}
         <aside className="lg:col-span-4 space-y-8">
-          <FocusTimerCard />
-
           <section>
             <SectionTitle title="Coming up" meta="Pending entries" />
             <ul className="divide-y divide-midnight/10 dark:divide-[#F0EDF6]/10 border-b border-midnight/12 dark:border-[#F0EDF6]/12">
