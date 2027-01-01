@@ -85,8 +85,6 @@ export function GrowthPage() {
   const avgSleep = state.sleepLogs.length
     ? (state.sleepLogs.reduce((acc, s) => acc + s.durationHours, 0) / state.sleepLogs.length).toFixed(1)
     : '—';
-  const totalStudyMins = state.learning.studySessions.reduce((acc, s) => acc + s.durationMinutes, 0);
-  const totalPagesRead = state.learning.books.reduce((acc, b) => acc + b.pagesRead, 0);
 
   return (
     <div className="space-y-10 md:space-y-12">
@@ -466,7 +464,7 @@ export function GrowthPage() {
           <section className="grid grid-cols-2 lg:grid-cols-4 border-y border-midnight/12 dark:border-[#F0EDF6]/12 divide-y lg:divide-y-0 lg:divide-x divide-midnight/10 dark:divide-[#F0EDF6]/10">
             {[
               { label: 'Average sleep', value: avgSleep === '—' ? '—' : `${avgSleep}h`, note: `${state.sleepLogs.length} nights recorded` },
-              { label: 'Reading & study', value: `${totalPagesRead}p`, note: `${totalStudyMins} study minutes` },
+              { label: 'Memories', value: String(state.memories.length), note: 'Moments preserved' },
               { label: 'Saved focus sessions', value: String(state.focusSessions.length), note: 'Timestamp verified' },
               { label: 'Journal entries', value: String(state.journalEntries.length), note: 'Reflections recorded' },
             ].map((m) => (
