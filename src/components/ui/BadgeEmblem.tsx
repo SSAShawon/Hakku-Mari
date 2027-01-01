@@ -1,5 +1,15 @@
 import React from 'react';
 import { ProgressBar } from './BotanicalUI';
+import englishTrophy from '../../assets/badges/english.webp';
+import academicTrophy from '../../assets/badges/academic.webp';
+import programmingTrophy from '../../assets/badges/programming.webp';
+import walkingTrophy from '../../assets/badges/walking.webp';
+import workoutTrophy from '../../assets/badges/workout.webp';
+import namajTrophy from '../../assets/badges/namaj.webp';
+import dailyChampionTrophy from '../../assets/badges/daily-champion.webp';
+import perfectDayTrophy from '../../assets/badges/perfect-day.webp';
+import goldenDayTrophy from '../../assets/badges/golden-day.webp';
+import generalTrophy from '../../assets/badges/general.webp';
 
 export type BadgeFamily =
   | 'english'
@@ -39,8 +49,22 @@ const FAMILY_PALETTE: Record<BadgeFamily, { stroke: string; fill: string; accent
   general: { stroke: '#6D5D9B', fill: 'rgba(169,154,205,0.2)', accent: '#9DBCD0' },
 };
 
+const TROPHY_IMAGES: Record<BadgeFamily, string> = {
+  english: englishTrophy,
+  academic: academicTrophy,
+  programming: programmingTrophy,
+  walking: walkingTrophy,
+  workout: workoutTrophy,
+  namaj: namajTrophy,
+  daily_champion: dailyChampionTrophy,
+  perfect_day: perfectDayTrophy,
+  golden_day: goldenDayTrophy,
+  general: generalTrophy,
+};
+
 /**
- * Hand-crafted geometric/botanical/celestial SVG artifact emblem for Ethereal Dreamscape badges.
+ * Trophy emblem: AI-generated golden trophy artwork per badge family.
+ * Falls back to the hand-crafted SVG emblem if an image is unavailable.
  */
 export function BadgeEmblem({
   family,
@@ -55,6 +79,25 @@ export function BadgeEmblem({
   const stroke = unlocked ? pal.stroke : 'currentColor';
   const fill = unlocked ? pal.fill : 'none';
   const opacity = unlocked ? 1 : 0.42;
+  const trophyImage = TROPHY_IMAGES[family];
+
+  if (trophyImage) {
+    return (
+      <img
+        src={trophyImage}
+        alt=""
+        aria-hidden="true"
+        width={size}
+        height={size}
+        style={{ width: size, height: size }}
+        className={`shrink-0 rounded-full object-cover ring-2 ${
+          unlocked
+            ? 'ring-[#C99A4B]/80 shadow-[0_2px_10px_rgba(180,140,60,0.35)]'
+            : 'ring-midnight/10 grayscale opacity-45 dark:ring-white/10'
+        }`}
+      />
+    );
+  }
 
   return (
     <svg
@@ -191,7 +234,7 @@ export function CollectibleBadgeCard({
       }`}
     >
       <div className="flex items-start gap-3">
-        <BadgeEmblem family={family} unlocked={unlocked} size={42} />
+        <BadgeEmblem family={family} unlocked={unlocked} size={54} />
         <div className="min-w-0 flex-1 space-y-1.5">
           <p className="font-serif-display text-lg text-midnight dark:text-[#F0EDF6] leading-tight">
             {title}

@@ -10,6 +10,7 @@ import { JournalPage } from './pages/JournalPage';
 import { PeacePage } from './pages/PeacePage';
 import { MemoriesPage } from './pages/MemoriesPage';
 import { GrowthPage } from './pages/GrowthPage';
+import { BadgesPage } from './pages/BadgesPage';
 import { CalendarPage } from './pages/CalendarPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { AuthProvider, useAuth } from './auth/AuthContext';
@@ -43,6 +44,8 @@ function UniverseRouter() {
         return <MemoriesPage />;
       case 'growth':
         return <GrowthPage />;
+      case 'badges':
+        return <BadgesPage />;
       case 'calendar':
         return <CalendarPage />;
       case 'settings':

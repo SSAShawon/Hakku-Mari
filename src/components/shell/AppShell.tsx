@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
+  Award,
   Bell,
   Calendar,
   CalendarCheck,
@@ -55,6 +56,7 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
   {
     title: 'Horizon',
     items: [
+      { id: 'badges', label: 'My Badges', icon: Award },
       { id: 'growth', label: 'My Growth', icon: TrendingUp },
     ],
   },

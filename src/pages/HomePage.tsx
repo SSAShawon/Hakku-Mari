@@ -561,6 +561,15 @@ export function HomePage() {
               index="F. Artifacts"
               title="Achievement Showcase"
               meta={`${state.forest.achievements.filter((a) => a.unlocked).length} unlocked`}
+              action={
+                <button
+                  type="button"
+                  onClick={() => setRoute('badges')}
+                  className="specimen-label text-dream-lavender-deep hover:text-midnight dark:text-[#9DBCD0] underline underline-offset-4 cursor-pointer"
+                >
+                  View all badges
+                </button>
+              }
             />
 
             <div className="grid grid-cols-2 gap-3">

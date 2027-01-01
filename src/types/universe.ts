@@ -6,6 +6,7 @@ export type RouteId =
   | 'journal'
   | 'peace'
   | 'memories'
+  | 'badges'
   | 'growth'
   | 'calendar'
   | 'settings';
