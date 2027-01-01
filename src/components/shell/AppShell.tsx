@@ -2,8 +2,6 @@ import React, { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Bell,
-  BookOpen,
-  Briefcase,
   Calendar,
   CalendarCheck,
   ChevronLeft,
@@ -63,8 +61,6 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
   {
     title: 'Archive',
     items: [
-      { id: 'learning', label: 'My Learning', icon: BookOpen },
-      { id: 'career', label: 'My Career', icon: Briefcase },
       { id: 'memories', label: 'My Memories', icon: ImageIcon },
       { id: 'settings', label: 'Settings', icon: Settings },
     ],
@@ -164,11 +160,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     for (const j of state.journalEntries) {
       if (j.title.toLowerCase().includes(q) || j.body.toLowerCase().includes(q)) {
         results.push({ label: j.title, meta: `Diary · ${j.date}`, route: 'journal' });
-      }
-    }
-    for (const b of state.learning.books) {
-      if (b.title.toLowerCase().includes(q) || b.author.toLowerCase().includes(q)) {
-        results.push({ label: b.title, meta: `Library · ${b.author}`, route: 'learning' });
       }
     }
     for (const m of state.memories) {

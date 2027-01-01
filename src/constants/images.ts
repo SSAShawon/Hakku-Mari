@@ -12,7 +12,6 @@ export const ATELIER_DESK_STILL_LIFE = '/src/assets/images/atelier_still_life_de
 export const DREAMSCAPE_HERO_MORNING = '/src/assets/images/dreamscape_hero_morning_1798705248297.jpg';
 export const DREAMSCAPE_HERO_NIGHT = '/src/assets/images/dreamscape_hero_night_1798705247643.jpg';
 export const DREAMSCAPE_LAKE_PEACE = '/src/assets/images/dreamscape_lake_peace_1798705248157.jpg';
-export const DREAMSCAPE_LIBRARY_DREAM = '/src/assets/images/dreamscape_library_dream_1798705248213.jpg';
 export const DREAMSCAPE_GARDEN_BLOOM = '/src/assets/images/dreamscape_garden_bloom_1798705247757.jpg';
 
 // Time-based Living Dreamscape panoramic hero plates
