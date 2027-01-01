@@ -13,10 +13,7 @@
   "functions": {
     "api/index.ts": {
       "maxDuration": 30,
-      "includeFiles": [
-        "server/node_modules/argon2/**",
-        "server/node_modules/node-gyp-build/**"
-      ]
+      "includeFiles": "server/node_modules/argon2/**"
     }
   }
 }
