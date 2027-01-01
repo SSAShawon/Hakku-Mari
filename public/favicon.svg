@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Day of Hakku Mari">
+  <defs>
+    <linearGradient id="bg" x1="6" y1="2" x2="58" y2="62" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#25243F"/>
+      <stop offset="1" stop-color="#141326"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="46" cy="12" r="42" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#9DBCD0" stop-opacity="0.3"/>
+      <stop offset="0.55" stop-color="#A99ACD" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#A99ACD" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="crescent" x1="12" y1="35" x2="52" y2="45" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#A99ACD"/>
+      <stop offset="1" stop-color="#9DBCD0"/>
+    </linearGradient>
+    <linearGradient id="leaf" x1="16" y1="18" x2="46" y2="32" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#BBD9CA"/>
+      <stop offset="1" stop-color="#8FBAA7"/>
+    </linearGradient>
+    <linearGradient id="stem" x1="32" y1="43" x2="34" y2="19" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#A8C7B7"/>
+      <stop offset="1" stop-color="#DCEBE4"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#bg)"/>
+  <rect width="64" height="64" rx="14" fill="url(#glow)"/>
+  <path d="M32 43C31.6 35 31.8 27 34.2 19.2" fill="none" stroke="url(#stem)" stroke-width="2.8" stroke-linecap="round"/>
+  <path d="M31.8 32C28.5 24.5 22 20.5 14.8 21.2C15.5 28.5 21.8 33.5 31.8 32Z" fill="url(#leaf)"/>
+  <path d="M33.2 27.4C35 20 41.5 14.8 49 14.2C48.8 21.2 43.2 27.6 33.2 27.4Z" fill="url(#leaf)"/>
+  <path d="M11.5 35C14.5 50.5 49.5 50.5 52.5 35C46 43.2 18 43.2 11.5 35Z" fill="url(#crescent)"/>
+  <path d="M34.3 8.1C34.3 12 35.7 13.4 39.6 13.4C35.7 13.4 34.3 14.8 34.3 18.7C34.3 14.8 32.9 13.4 29 13.4C32.9 13.4 34.3 12 34.3 8.1Z" fill="#F0EDF6"/>
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="13.25" fill="none" stroke="#F0EDF6" stroke-opacity="0.14" stroke-width="1.5"/>
+</svg>

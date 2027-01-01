@@ -32,6 +32,7 @@ import { useAuth } from '../../auth/AuthContext';
 import type { RouteId } from '../../types/universe';
 import { formatLongDate } from '../../services/calculations';
 import { defaultLocalRepository, readPreV4BackupRaw } from '../../services/repository';
+import { BrandMark } from '../brand/BrandMark';
 
 interface NavItem {
   id: RouteId;
@@ -234,18 +235,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             className="flex items-center gap-3 min-w-0 cursor-pointer text-left"
             aria-label="Go to Day of Hakku Mari home"
           >
-            <span className="w-8 h-8 rounded-full border border-dream-lavender-deep/35 bg-gradient-to-br from-[#A99ACD]/30 to-[#9DBCD0]/30 text-midnight dark:border-[#9DBCD0]/45 dark:from-[#493B5D]/70 dark:to-[#25243F] dark:text-[#F0EDF6] flex items-center justify-center shrink-0">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                <path
-                  d="M15.5 4.2A7.8 7.8 0 1 0 19.8 16.5A6.2 6.2 0 1 1 15.5 4.2Z"
-                  stroke="currentColor"
-                  strokeWidth="1.4"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-                <circle cx="17.5" cy="7" r="1" fill="currentColor" />
-              </svg>
-            </span>
+            <BrandMark className="w-8 h-8" />
             {!sidebarCollapsed && (
               <div className="min-w-0">
                 <span className="block font-serif-display text-[19px] leading-none tracking-[-0.02em] text-midnight dark:text-[#F0EDF6] whitespace-nowrap truncate">
@@ -629,11 +619,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               className="relative max-h-[82vh] overflow-y-auto rounded-t-2xl bg-cloud-surface dark:bg-[#1F1E37] border-t border-midnight/16 dark:border-[#F0EDF6]/16 p-6"
             >
               <div className="flex items-center justify-between pb-4 mb-4 border-b border-midnight/10 dark:border-[#F0EDF6]/12">
-                <div>
-                  <span className="specimen-label text-dream-lavender-deep dark:text-[#9DBCD0]">Dreamscape</span>
-                  <h2 className="font-serif-display text-3xl text-midnight dark:text-[#F0EDF6] leading-tight">
-                    All Realms
-                  </h2>
+                <div className="flex items-center gap-3">
+                  <BrandMark className="w-10 h-10" />
+                  <div>
+                    <span className="specimen-label text-dream-lavender-deep dark:text-[#9DBCD0]">Dreamscape</span>
+                    <h2 className="font-serif-display text-3xl text-midnight dark:text-[#F0EDF6] leading-tight">
+                      All Realms
+                    </h2>
+                  </div>
                 </div>
                 <button
                   type="button"

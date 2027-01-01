@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { useAuth } from '../../auth/AuthContext';
+import { BrandMark } from '../brand/BrandMark';
 
 export function AuthScreen() {
   const { phase, error, busy, setup, login, refreshStatus } = useAuth();
@@ -31,9 +32,12 @@ export function AuthScreen() {
   return (
     <div className="min-h-screen flex items-center justify-center bg-cloud-canvas text-midnight dark:bg-[#141326] dark:text-[#F0EDF6] px-4 py-10">
       <div className="w-full max-w-md rounded-2xl border border-midnight/12 bg-cloud-surface p-7 shadow-xl shadow-midnight/10 dark:border-[#F0EDF6]/12 dark:bg-[#1F1E37]">
-        <p className="font-mono text-[10px] tracking-[0.18em] uppercase text-dream-lavender-deep dark:text-[#9DBCD0]">
-          Day of Hakku Mari
-        </p>
+        <div className="flex items-center gap-3">
+          <BrandMark className="w-10 h-10" />
+          <p className="font-mono text-[10px] tracking-[0.18em] uppercase text-dream-lavender-deep dark:text-[#9DBCD0]">
+            Day of Hakku Mari
+          </p>
+        </div>
         <h1 className="font-serif-display text-3xl leading-tight mt-1.5">
           {isSetup ? 'Create your private sanctuary' : 'Welcome back'}
         </h1>
@@ -153,6 +157,7 @@ export function AuthLoadingScreen() {
   return (
     <div className="min-h-screen flex items-center justify-center bg-cloud-canvas text-midnight dark:bg-[#141326] dark:text-[#F0EDF6]">
       <div className="text-center space-y-2">
+        <BrandMark className="w-12 h-12 mx-auto" />
         <p className="font-serif-display text-2xl">Day of Hakku Mari</p>
         <p className="text-xs text-ink-muted dark:text-[#C3BFD4]">Checking your session…</p>
       </div>

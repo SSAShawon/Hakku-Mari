@@ -26,6 +26,7 @@ import {
 } from './components/auth/AuthScreen';
 import { createApiRepository, type ApiRepository } from './services/apiRepository';
 import { ApiError, type WorkspaceResponse } from './services/apiClient';
+import { BrandMark } from './components/brand/BrandMark';
 
 function UniverseRouter() {
   const { route, state } = useUniverse();
@@ -80,6 +81,7 @@ function WorkspaceLoadingScreen() {
   return (
     <div className="min-h-screen flex items-center justify-center bg-cloud-canvas text-midnight dark:bg-[#141326] dark:text-[#F0EDF6]">
       <div className="text-center space-y-2">
+        <BrandMark className="w-12 h-12 mx-auto" />
         <p className="font-serif-display text-2xl">Day of Hakku Mari</p>
         <p className="text-xs text-ink-muted dark:text-[#C3BFD4]">Loading your workspace…</p>
       </div>
