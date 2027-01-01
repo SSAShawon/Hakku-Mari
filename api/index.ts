@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { createApp } from '../server/src/app';
-import { loadConfig, type ServerConfig } from '../server/src/config';
-import { connectDatabase } from '../server/src/db';
+import { createApp } from '../server/src/app.js';
+import { loadConfig, type ServerConfig } from '../server/src/config.js';
+import { connectDatabase } from '../server/src/db.js';
 
 interface Runtime {
   config: ServerConfig;
