@@ -7,6 +7,7 @@ import { GardenPage } from './pages/GardenPage';
 import { PlannerPage } from './pages/PlannerPage';
 import { HealthPage } from './pages/HealthPage';
 import { JournalPage } from './pages/JournalPage';
+import { MyDiaryPage } from './pages/DiaryPage';
 import { PeacePage } from './pages/PeacePage';
 import { MemoriesPage } from './pages/MemoriesPage';
 import { GrowthPage } from './pages/GrowthPage';
@@ -38,6 +39,8 @@ function UniverseRouter() {
         return <HealthPage />;
       case 'journal':
         return <JournalPage />;
+      case 'diary':
+        return <MyDiaryPage />;
       case 'peace':
         return <PeacePage />;
       case 'memories':
