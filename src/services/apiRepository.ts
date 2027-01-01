@@ -14,6 +14,7 @@ import {
   ApiError,
   extractConflictSnapshot,
   fetchWorkspace,
+  fetchWorkspaceRevision,
   postWorkspaceCommand,
   postWorkspaceImport,
   postWorkspaceReconcile,
@@ -87,6 +88,11 @@ export class ApiRepository implements CloudRepository {
     this.applySnapshot(response);
     this.emit('saved', response.updatedAt);
     return response;
+  }
+
+  /** Lightweight revision probe used by fast cross-device sync polling. */
+  async fetchRevision(): Promise<{ revision: number; updatedAt: string }> {
+    return fetchWorkspaceRevision();
   }
 
   async pullRemoteSnapshot(

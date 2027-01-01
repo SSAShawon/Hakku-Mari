@@ -53,6 +53,23 @@ export function createApp(config: ServerConfig): Express {
   app.use(cookieParser());
   app.use(express.json({ limit: '2mb' }));
 
+  // Fast cross-device sync polls the cheap revision endpoint every few
+  // seconds per open tab, so it gets its own generous limiter and is skipped
+  // by the general API limiter (two devices on one IP would otherwise burn
+  // through the shared general quota just by polling).
+  app.use(
+    '/api/workspace/revision',
+    rateLimit({
+      windowMs: config.apiRateLimitWindowMs,
+      limit: Math.max(config.apiRateLimitMax * 6, 3000),
+      standardHeaders: 'draft-8',
+      legacyHeaders: false,
+      handler: (_req, res) => {
+        res.status(429).json({ error: 'Too many requests. Please try again later.' });
+      },
+    })
+  );
+
   app.use(
     '/api',
     rateLimit({
@@ -60,6 +77,7 @@ export function createApp(config: ServerConfig): Express {
       limit: config.apiRateLimitMax,
       standardHeaders: 'draft-8',
       legacyHeaders: false,
+      skip: (req) => req.originalUrl.split('?')[0] === '/api/workspace/revision',
       handler: (_req, res) => {
         res.status(429).json({ error: 'Too many requests. Please try again later.' });
       },

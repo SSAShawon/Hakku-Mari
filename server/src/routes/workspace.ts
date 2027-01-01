@@ -6,6 +6,7 @@ import { requireCsrf } from '../middleware/csrf.js';
 import {
   applyWorkspaceCommandRequest,
   getWorkspaceSnapshot,
+  getWorkspaceRevision,
   importWorkspaceRequest,
   putWorkspaceSnapshot,
   reconcileWorkspaceRequest,
@@ -94,6 +95,13 @@ export function createWorkspaceRouter(config: ServerConfig): Router {
     const ownerId = req.auth!.owner.id;
     const snapshot = await getWorkspaceSnapshot(ownerId);
     res.json(snapshot);
+  });
+
+  // Lightweight revision probe for fast cross-device sync polling.
+  router.get('/revision', async (req, res) => {
+    const ownerId = req.auth!.owner.id;
+    const revision = await getWorkspaceRevision(ownerId);
+    res.set('Cache-Control', 'no-store').json(revision);
   });
 
   router.post('/commands', requireCsrf, async (req, res) => {

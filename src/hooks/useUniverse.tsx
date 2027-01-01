@@ -723,6 +723,71 @@ export function UniverseProvider({
     };
   }, [cloudMode, runRewardSync]);
 
+  // Fast cross-device sync: while this tab is visible, poll the lightweight
+  // revision endpoint every 3 seconds. If another device (phone/PC) saved in
+  // the meantime, pull the full snapshot and adopt it silently — no refresh
+  // or refocus needed. Typing in a form field or a pending save pauses the
+  // pull for that tick so in-progress edits are never clobbered; the next
+  // tick (<=3s later) retries.
+  useEffect(() => {
+    if (!cloudMode || !repository) return;
+    let cancelled = false;
+    let inFlight = false;
+
+    const isTyping = () => {
+      const el = document.activeElement as HTMLElement | null;
+      return Boolean(
+        el &&
+          (el.tagName === 'INPUT' ||
+            el.tagName === 'TEXTAREA' ||
+            el.tagName === 'SELECT' ||
+            el.isContentEditable)
+      );
+    };
+
+    const check = async () => {
+      if (cancelled || inFlight) return;
+      if (document.visibilityState !== 'visible') return;
+      if (queueRef.current.length > 0 || drainingRef.current || isTyping()) return;
+      inFlight = true;
+      try {
+        const remote = await repository.fetchRevision();
+        if (cancelled || remote.revision <= confirmedRevisionRef.current) return;
+        const snapshot = await repository.loadWorkspace();
+        if (cancelled) return;
+        if (queueRef.current.length > 0 || drainingRef.current || isTyping()) return;
+        if (snapshot.revision <= confirmedRevisionRef.current) return;
+        adoptServerSnapshot({
+          revision: snapshot.revision,
+          state: snapshot.state,
+          todayKey: snapshot.todayKey,
+          updatedAt: snapshot.updatedAt,
+        });
+        stateRef.current = snapshot.state;
+        setState(snapshot.state);
+        setPersistenceStatus('saved');
+        setPersistenceError(null);
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 401) {
+          onSessionExpired?.();
+          return;
+        }
+        // Silent otherwise: the next tick retries, and mount/focus reconcile
+        // plus the command queue still surface genuine sync failures.
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const interval = window.setInterval(() => {
+      void check();
+    }, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [cloudMode, repository, adoptServerSnapshot, onSessionExpired]);
+
   useEffect(() => {
     if (cloudMode) return;
     const onFocus = () => {
