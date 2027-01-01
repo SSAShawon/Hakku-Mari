@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowRight, SlidersHorizontal, Trees } from 'lucide-react';
+import { ArrowRight, SlidersHorizontal } from 'lucide-react';
 import {
   DREAMSCAPE_SCENE_DAWN,
   DREAMSCAPE_SCENE_DAYLIGHT,
@@ -17,7 +17,6 @@ import {
   resolveCurrentDreamscapeDate,
   type DreamscapePeriod,
 } from '../../services/dreamscapeTime';
-import type { RouteId } from '../../types/universe';
 
 interface SceneConfig {
   id: DreamscapePeriod;
@@ -141,7 +140,6 @@ interface LivingDreamscapeHeroProps {
   totalForNextLevel: number;
   reducedMotion?: boolean;
   onOpenGarden: () => void;
-  onNavigate: (route: RouteId) => void;
   onCustomize: () => void;
 }
 
@@ -157,7 +155,6 @@ export function LivingDreamscapeHero({
   totalForNextLevel,
   reducedMotion = false,
   onOpenGarden,
-  onNavigate,
   onCustomize,
 }: LivingDreamscapeHeroProps) {
   const [nowDate, setNowDate] = useState<Date>(() => resolveCurrentDreamscapeDate());
@@ -452,14 +449,6 @@ export function LivingDreamscapeHero({
             >
               Open my garden
               <ArrowRight className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate('forest')}
-              className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border text-xs font-medium tracking-wide transition-colors cursor-pointer ${scene.secondaryButtonClass}`}
-            >
-              <Trees className="w-3.5 h-3.5" />
-              Explore 3D forest
             </button>
             <button
               type="button"

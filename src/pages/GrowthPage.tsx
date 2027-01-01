@@ -18,12 +18,7 @@ import {
   YAxis,
 } from 'recharts';
 import { useUniverse } from '../hooks/useUniverse';
-import {
-  calculateFinanceTotals,
-  calculateLifeBalance,
-  convertFromBdt,
-  formatMoney,
-} from '../services/calculations';
+import { calculateLifeBalance } from '../services/calculations';
 import {
   calculateMonthlyAnalytics,
   calculateWeeklyReview,
@@ -44,7 +39,6 @@ type GrowthTab = 'weekly' | 'monthly' | 'balance';
 
 export function GrowthPage() {
   const { state, todayKey } = useUniverse();
-  const currency = state.settings.currency;
   const [tab, setTab] = useState<GrowthTab>('weekly');
   const [monthCursor, setMonthCursor] = useState(() => {
     const now = new Date();
@@ -57,10 +51,6 @@ export function GrowthPage() {
     [state, monthCursor, todayKey]
   );
   const lifeBalance = useMemo(() => calculateLifeBalance(state, todayKey), [state, todayKey]);
-  const financeTotals = useMemo(
-    () => calculateFinanceTotals(state.finance.transactions),
-    [state.finance.transactions]
-  );
 
   const sleepTrend = useMemo(
     () =>
@@ -460,22 +450,6 @@ export function GrowthPage() {
                 )}
               </div>
 
-              <div>
-                <SectionTitle index="Horizon" title="Goal progress" />
-                <div className="space-y-3">
-                  {monthly.goalsSummary.map((g) => (
-                    <div key={g.id} className="space-y-1">
-                      <div className="flex justify-between gap-2 text-xs text-midnight dark:text-[#F0EDF6]">
-                        <span className="truncate">{g.title}</span>
-                        <span className={`font-mono tabular-nums shrink-0 ${g.overdue ? 'text-rose-deep dark:text-[#D8A9BD]' : 'text-ink-muted dark:text-[#C3BFD4]'}`}>
-                          {g.overdue ? `Overdue · ${g.progress}%` : `${g.progress}%`}
-                        </span>
-                      </div>
-                      <ProgressBar value={g.progress} tone={g.overdue ? 'blush' : 'sage'} />
-                    </div>
-                  ))}
-                </div>
-              </div>
             </div>
           </section>
 
@@ -494,7 +468,7 @@ export function GrowthPage() {
               { label: 'Average sleep', value: avgSleep === '—' ? '—' : `${avgSleep}h`, note: `${state.sleepLogs.length} nights recorded` },
               { label: 'Reading & study', value: `${totalPagesRead}p`, note: `${totalStudyMins} study minutes` },
               { label: 'Saved focus sessions', value: String(state.focusSessions.length), note: 'Timestamp verified' },
-              { label: 'Net reserve', value: formatMoney(financeTotals.balanceBdt, currency), note: `${currency} ledger balance` },
+              { label: 'Journal entries', value: String(state.journalEntries.length), note: 'Reflections recorded' },
             ].map((m) => (
               <div key={m.label} className="py-5 px-4 first:lg:pl-0 last:lg:pr-0">
                 <span className="block specimen-label text-mist-muted dark:text-[#9893B0]">{m.label}</span>
@@ -509,7 +483,7 @@ export function GrowthPage() {
           </section>
 
           <section className="grid lg:grid-cols-12 gap-9">
-            <div className="lg:col-span-6">
+            <div className="lg:col-span-12">
               <SectionTitle index="Harmony" title="Life balance" meta="Six-axis harmony across your universe" />
               <SurfaceCard className="p-5">
                 <div className="h-[260px]">
@@ -524,28 +498,6 @@ export function GrowthPage() {
               </SurfaceCard>
             </div>
 
-            <div className="lg:col-span-6">
-              <SectionTitle index="Overview" title="Financial balance" meta={`Recorded values in ${currency}`} />
-              <SurfaceCard className="p-5">
-                <div className="h-[260px]">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <BarChart
-                      data={[
-                        { name: 'Income', value: convertFromBdt(financeTotals.incomeBdt, currency) },
-                        { name: 'Spending', value: convertFromBdt(financeTotals.expenseBdt, currency) },
-                      ]}
-                      margin={{ top: 10, right: 12, left: -12, bottom: 0 }}
-                    >
-                      <CartesianGrid stroke="rgba(157,188,208,0.16)" vertical={false} strokeDasharray="3 3" />
-                      <XAxis dataKey="name" tick={{ fontSize: 11, fill: '#7E7A96' }} axisLine={false} tickLine={false} />
-                      <YAxis tick={{ fontSize: 11, fill: '#7E7A96' }} axisLine={false} tickLine={false} />
-                      <Tooltip />
-                      <Bar dataKey="value" fill="#9DBCD0" radius={[4, 4, 0, 0]} maxBarSize={56} />
-                    </BarChart>
-                  </ResponsiveContainer>
-                </div>
-              </SurfaceCard>
-            </div>
           </section>
 
           <section className="grid lg:grid-cols-12 gap-9">

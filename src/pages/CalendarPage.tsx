@@ -53,7 +53,6 @@ export function CalendarPage() {
   const weekKeys = useMemo(() => Array.from({ length: 7 }, (_, i) => getOffsetDateKey(i - 2)), []);
 
   const eventsOn = (dk: string) => state.events.filter((e) => e.date === dk);
-  const goalsDueOn = (dk: string) => state.goals.filter((g) => g.targetDate === dk);
 
   const openAdd = (targetDate: string = selectedDate) => {
     setTitle('');
@@ -71,7 +70,7 @@ export function CalendarPage() {
       <PageHeader
         eyebrow="Lunar calendar"
         title="My Calendar"
-        subtitle="Seasonal engagements, reminders, target dates, and gatherings arranged under calm skies."
+        subtitle="Seasonal engagements, reminders, and gatherings arranged under calm skies."
         action={
           <>
             <SegmentedTabs
@@ -265,7 +264,7 @@ export function CalendarPage() {
         {/* Agenda Sidebar */}
         <aside className="lg:col-span-4 space-y-5">
           <SectionTitle index="Agenda" title={selectedDate} meta="Pinned margin notes" />
-          {eventsOn(selectedDate).length === 0 && goalsDueOn(selectedDate).length === 0 ? (
+          {eventsOn(selectedDate).length === 0 ? (
             <p className="quote-italic text-base text-ink-muted dark:text-[#C3BFD4]">
               Nothing recorded for this day. Enjoy the quiet sky or pin an engagement below.
             </p>
@@ -287,11 +286,6 @@ export function CalendarPage() {
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
-                </li>
-              ))}
-              {goalsDueOn(selectedDate).map((g) => (
-                <li key={g.id} className="py-3 text-xs text-lavender-deep dark:text-[#9DBCD0]">
-                  Chapter due: <strong className="text-midnight dark:text-[#F0EDF6] font-medium">{g.title}</strong>
                 </li>
               ))}
             </ul>

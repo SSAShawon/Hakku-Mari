@@ -19,13 +19,11 @@ import {
   PRAYER_LABELS,
   PRAYER_ORDER,
   calculateDailyActivityProgress,
-  calculateDerivedGoalProgress,
   calculateNamajStreaks,
   evaluateAchievements,
   evaluateDailyCompletionStatus,
   getActivityBadgeProgress,
   getActivityProfileXpReward,
-  getLinkedTasksForGoal,
   getNamajDayCount,
   getTotalCompletedPrayers,
 } from '../services/metrics';
@@ -157,11 +155,6 @@ export function HomePage() {
         .slice(0, 4),
     [state.events, todayKey]
   );
-  const activeGoals = useMemo(
-    () => state.goals.filter((g) => g.status !== 'archived').slice(0, 3),
-    [state.goals]
-  );
-
   const handleQuickTask = (e: React.FormEvent) => {
     e.preventDefault();
     const clean = quickTaskTitle.trim();
@@ -223,7 +216,6 @@ export function HomePage() {
         totalForNextLevel={levelInfo.totalForNextLevel}
         reducedMotion={state.settings.reducedMotion}
         onOpenGarden={() => setRoute('garden')}
-        onNavigate={setRoute}
         onCustomize={() => setCustomizeOpen(true)}
       />
 
@@ -280,7 +272,7 @@ export function HomePage() {
           label="Profile XP"
           value={state.forest.xp.toLocaleString()}
           hint={`Lvl ${levelInfo.level} · ${levelInfo.title}`}
-          onClick={() => setRoute('forest')}
+          onClick={() => setRoute('growth')}
         />
         <StatMetric
           label="Garden Coins"
@@ -569,15 +561,6 @@ export function HomePage() {
               index="F. Artifacts"
               title="Achievement Showcase"
               meta={`${state.forest.achievements.filter((a) => a.unlocked).length} unlocked`}
-              action={
-                <button
-                  type="button"
-                  onClick={() => setRoute('forest')}
-                  className="specimen-label text-dream-lavender-deep hover:text-midnight dark:text-[#9DBCD0] underline underline-offset-4 cursor-pointer"
-                >
-                  View All Achievements
-                </button>
-              }
             />
 
             <div className="grid grid-cols-2 gap-3">
@@ -660,7 +643,7 @@ export function HomePage() {
           </section>
           )}
 
-          {/* G. Upcoming Events & Goals */}
+          {/* G. Upcoming Events */}
           {showWidget('horizon') && (
           <section className="space-y-6">
             <div>
@@ -696,40 +679,6 @@ export function HomePage() {
               )}
             </div>
 
-            <div>
-              <SectionTitle
-                title="Goal Progress"
-                action={
-                  <button
-                    type="button"
-                    onClick={() => setRoute('goals')}
-                    className="specimen-label text-dream-lavender-deep hover:text-midnight dark:text-[#9DBCD0] underline underline-offset-4 cursor-pointer"
-                  >
-                    All goals
-                  </button>
-                }
-              />
-              <div className="space-y-3.5">
-                {activeGoals.map((goal, idx) => {
-                  const linked = getLinkedTasksForGoal(goal, state.tasks);
-                  const progress = calculateDerivedGoalProgress(goal, linked);
-                  const tones: ('sage' | 'lavender' | 'blush')[] = ['sage', 'lavender', 'blush'];
-                  return (
-                    <div key={goal.id} className="space-y-1.5">
-                      <div className="flex items-baseline justify-between gap-3">
-                        <span className="font-serif-display text-lg text-midnight dark:text-[#F0EDF6] truncate">
-                          {goal.title}
-                        </span>
-                        <span className="font-mono text-xs text-mist-muted dark:text-[#C3BFD4] tabular-nums shrink-0">
-                          {progress}%
-                        </span>
-                      </div>
-                      <ProgressBar value={progress} tone={tones[idx % 3]} />
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
           </section>
           )}
         </aside>
@@ -814,7 +763,7 @@ export function HomePage() {
             { id: 'namaj', label: "Today's Namaj" },
             { id: 'focus', label: 'Focus center timer' },
             { id: 'achievements', label: 'Achievement showcase' },
-            { id: 'horizon', label: 'Upcoming events & goals' },
+            { id: 'horizon', label: 'Upcoming events' },
           ].map((w) => {
             const visible = showWidget(w.id);
             return (

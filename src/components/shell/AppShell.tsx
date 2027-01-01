@@ -8,7 +8,6 @@ import {
   CalendarCheck,
   ChevronLeft,
   ChevronRight,
-  Compass,
   Flower2,
   HeartPulse,
   Home,
@@ -20,10 +19,7 @@ import {
   Search,
   Settings,
   Sun,
-  Target,
-  Trees,
   TrendingUp,
-  Wallet,
   Wind,
   X,
 } from 'lucide-react';
@@ -61,16 +57,12 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
   {
     title: 'Horizon',
     items: [
-      { id: 'goals', label: 'My Goals', icon: Target },
-      { id: 'vision', label: 'My Vision', icon: Compass },
-      { id: 'forest', label: 'My Forest', icon: Trees },
       { id: 'growth', label: 'My Growth', icon: TrendingUp },
     ],
   },
   {
     title: 'Archive',
     items: [
-      { id: 'finance', label: 'My Finance', icon: Wallet },
       { id: 'learning', label: 'My Learning', icon: BookOpen },
       { id: 'career', label: 'My Career', icon: Briefcase },
       { id: 'memories', label: 'My Memories', icon: ImageIcon },
@@ -172,11 +164,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     for (const j of state.journalEntries) {
       if (j.title.toLowerCase().includes(q) || j.body.toLowerCase().includes(q)) {
         results.push({ label: j.title, meta: `Diary · ${j.date}`, route: 'journal' });
-      }
-    }
-    for (const g of state.goals) {
-      if (g.title.toLowerCase().includes(q)) {
-        results.push({ label: g.title, meta: `Goal · ${g.category}`, route: 'goals' });
       }
     }
     for (const b of state.learning.books) {
@@ -324,7 +311,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <div className="px-5 py-3 border-t border-midnight/10 dark:border-[#F0EDF6]/10 shrink-0">
             <button
               type="button"
-              onClick={() => setRoute('forest')}
+              onClick={() => setRoute('growth')}
               className="w-full text-left group cursor-pointer"
             >
               <span className="block specimen-label text-[9.5px] text-dream-lavender-deep dark:text-[#9DBCD0]">
@@ -708,7 +695,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <div className="max-h-80 overflow-y-auto p-3">
                 {searchQuery.trim() === '' ? (
                   <p className="p-5 quote-italic text-base text-mist-muted dark:text-[#9893B0] text-center">
-                    Search “water”, “journal”, “peace”, or “forest”.
+                    Search “water”, “journal”, “peace”, or “garden”.
                   </p>
                 ) : searchResults.length === 0 ? (
                   <p className="p-5 text-xs text-mist-muted dark:text-[#9893B0] text-center">

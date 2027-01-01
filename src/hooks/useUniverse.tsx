@@ -192,8 +192,8 @@ interface UniverseContextValue {
 }
 
 const VALID_ROUTES: RouteId[] = [
-  'home', 'garden', 'planner', 'health', 'journal', 'goals', 'vision', 'forest',
-  'finance', 'learning', 'career', 'peace', 'memories', 'growth', 'calendar', 'settings',
+  'home', 'garden', 'planner', 'health', 'journal',
+  'learning', 'career', 'peace', 'memories', 'growth', 'calendar', 'settings',
 ];
 
 function getInitialRoute(): RouteId {
