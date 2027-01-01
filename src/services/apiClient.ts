@@ -5,12 +5,16 @@ export const DEFAULT_API_BASE_URL = 'http://localhost:4000';
 
 export function getApiBaseUrl(): string {
   let configured = '';
+  let isProduction = false;
   try {
     configured = import.meta.env?.VITE_API_BASE_URL ?? '';
+    isProduction = Boolean(import.meta.env?.PROD);
   } catch {
     configured = '';
   }
-  const value = configured.trim() || DEFAULT_API_BASE_URL;
+  // Production deployments default to same-origin `/api` so a missing build-time
+  // env var cannot point browsers at localhost. Local dev still targets :4000.
+  const value = configured.trim() || (isProduction ? '' : DEFAULT_API_BASE_URL);
   return value.replace(/\/+$/, '');
 }
 
