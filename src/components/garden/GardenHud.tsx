@@ -5,12 +5,27 @@ import {
   Coins,
   Flower2,
   Map as MapIcon,
+  Moon,
   ScrollText,
+  Sun,
+  Sunrise,
+  Sunset,
   Settings,
   Sparkles,
   Store,
 } from 'lucide-react';
 import type { SeasonType } from '../../types/universe';
+import type { DreamscapePeriod } from '../../services/dreamscapeTime';
+
+export const GARDEN_PERIOD_META: Record<
+  DreamscapePeriod,
+  { label: string; Icon: React.ComponentType<{ className?: string }> }
+> = {
+  dawn: { label: 'Dawn', Icon: Sunrise },
+  daylight: { label: 'Daylight', Icon: Sun },
+  golden: { label: 'Golden Hour', Icon: Sunset },
+  moonlight: { label: 'Moonlight', Icon: Moon },
+};
 
 export type GardenOverlay =
   | 'world'
@@ -31,6 +46,7 @@ export function GardenTopHud({
   season,
   earnedToday,
   dailyCap,
+  period,
 }: {
   level: number;
   xpIntoLevel: number;
@@ -40,6 +56,7 @@ export function GardenTopHud({
   season: SeasonType;
   earnedToday: number;
   dailyCap: number;
+  period?: DreamscapePeriod;
 }) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-midnight/12 dark:border-[#F0EDF6]/14 bg-cloud-surface/92 dark:bg-[#1F1E37]/90 px-4 py-3">
@@ -66,18 +83,41 @@ export function GardenTopHud({
       </div>
 
       <div className="flex items-center gap-2.5 flex-wrap">
+        {period && (() => {
+          const meta = GARDEN_PERIOD_META[period];
+          const PeriodIcon = meta.Icon;
+          return (
+            <span
+              title={`Garden light: ${meta.label}`}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-dream-lavender/15 text-midnight dark:bg-[#2A2847] dark:text-[#C3BFD4] font-mono text-[10.5px] uppercase tracking-[0.06em]"
+            >
+              <PeriodIcon className="w-3 h-3 text-dream-lavender-deep dark:text-[#9DBCD0]" />
+              {meta.label}
+            </span>
+          );
+        })()}
         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-dream-lavender/15 text-midnight dark:bg-[#2A2847] dark:text-[#C3BFD4] font-mono text-[10.5px] uppercase tracking-[0.06em]">
           <Sparkles className="w-3 h-3 text-dream-lavender-deep dark:text-[#9DBCD0]" />
           {season}
         </span>
-        <span
-          title={`Daily activity rewards: ${earnedToday} / ${dailyCap} Coins`}
-          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#F5ECD4] border border-[#C9A86A]/40 text-[#4B3A1D] dark:bg-[#2E2940] dark:border-[#9DBCD0]/35 dark:text-[#F5E6BE] font-mono text-xs font-medium tabular-nums"
-        >
-          <Coins className="w-3.5 h-3.5" />
-          {coins.toLocaleString()}
-          <span className="text-[9.5px] opacity-75">({earnedToday}/{dailyCap})</span>
-        </span>
+        <div className="flex flex-col items-end gap-1">
+          <span
+            title={`Daily activity rewards: ${earnedToday} / ${dailyCap} Coins`}
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#F5ECD4] border border-[#C9A86A]/40 text-[#4B3A1D] dark:bg-[#2E2940] dark:border-[#9DBCD0]/35 dark:text-[#F5E6BE] font-mono text-xs font-medium tabular-nums"
+          >
+            <Coins className="w-3.5 h-3.5" />
+            {coins.toLocaleString()}
+          </span>
+          <div className="w-[118px] h-[4px] rounded-full bg-midnight/10 dark:bg-[#F0EDF6]/12 overflow-hidden" title={`Today: ${earnedToday} / ${dailyCap} Coins earned`}>
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-[#C9A86A] to-[#A8C7B7] transition-all duration-300"
+              style={{ width: `${Math.min(100, Math.round((earnedToday / Math.max(1, dailyCap)) * 100))}%` }}
+            />
+          </div>
+          <span className="font-mono text-[9px] tracking-[0.06em] uppercase text-mist-muted dark:text-[#9893B0] tabular-nums">
+            Today {earnedToday}/{dailyCap}
+          </span>
+        </div>
       </div>
     </div>
   );
@@ -103,11 +143,13 @@ export function GardenDock({
   onChange,
   inventoryCount,
   claimableQuests,
+  readyCrops = 0,
 }: {
   active: GardenOverlay;
   onChange: (next: GardenOverlay) => void;
   inventoryCount: number;
   claimableQuests: number;
+  readyCrops?: number;
 }) {
   return (
     <nav
@@ -133,6 +175,11 @@ export function GardenDock({
             {item.id === 'inventory' && inventoryCount > 0 && (
               <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-dream-lavender/35 text-[9.5px] font-mono tabular-nums">
                 {inventoryCount}
+              </span>
+            )}
+            {item.id === 'world' && readyCrops > 0 && (
+              <span title={`${readyCrops} crop${readyCrops === 1 ? '' : 's'} ready to collect`} className="ml-0.5 px-1.5 py-0.2 rounded-full bg-celestial-mint text-[#141326] text-[9.5px] font-mono tabular-nums">
+                {readyCrops} ready
               </span>
             )}
             {item.id === 'quests' && claimableQuests > 0 && (

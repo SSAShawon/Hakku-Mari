@@ -13,6 +13,7 @@ import {
 
 interface TestCommandResult {
   ok?: boolean;
+  collected?: number;
   awarded?: boolean;
   refunded?: number;
   completed?: boolean;
@@ -331,6 +332,35 @@ test('workspace commands: Garden purchase, plant, quest, protected landmarks, an
   assert.equal(refundAgain.changed, false);
   assert.equal(refundAgain.result.ok, false);
   assert.equal(refundAgain.state.garden.coins, 56);
+});
+
+test('workspace commands: garden/collect-all collects every mature crop once and leaves growing crops alone', () => {
+  const base = clean();
+  const state: UniverseState = {
+    ...base,
+    garden: {
+      ...base.garden,
+      plantedCrops: [
+        { id: 'crop-ready', itemId: 'seed-daisy', originX: 17, originY: 17, width: 1, height: 1, growthDurationHours: 1, plantedAtIso: '2027-01-15T09:00:00.000Z' },
+        { id: 'crop-growing', itemId: 'seed-tulip', originX: 18, originY: 17, width: 1, height: 1, growthDurationHours: 8, plantedAtIso: '2027-01-15T11:00:00.000Z' },
+        { id: 'crop-done', itemId: 'seed-rose', originX: 19, originY: 17, width: 1, height: 1, growthDurationHours: 1, plantedAtIso: '2027-01-14T09:00:00.000Z', collectedAtIso: '2027-01-15T10:00:00.000Z' },
+      ],
+    },
+  };
+
+  const collected = run(state, 'collect-all-1', { type: 'garden/collect-all', payload: {} });
+  assert.equal(collected.result.ok, true);
+  assert.equal(collected.result.collected, 1);
+  assert.equal(collected.changed, true);
+  const byId = new Map(collected.state.garden.plantedCrops.map((c) => [c.id, c]));
+  assert.equal(byId.get('crop-ready')?.collectedAtIso, '2027-01-15T12:00:00.000Z');
+  assert.equal(byId.get('crop-growing')?.collectedAtIso, undefined);
+  assert.equal(byId.get('crop-done')?.collectedAtIso, '2027-01-15T10:00:00.000Z');
+
+  const again = run(collected.state, 'collect-all-2', { type: 'garden/collect-all', payload: {} });
+  assert.equal(again.changed, false);
+  assert.equal(again.result.ok, false);
+  assert.equal(again.result.collected, 0);
 });
 
 test('workspace commands: reset-clean produces a genuinely empty starter workspace', () => {
