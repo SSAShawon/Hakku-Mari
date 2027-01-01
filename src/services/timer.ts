@@ -59,7 +59,7 @@ export function getBreakElapsedMs(timer: ActiveTimerState, nowMs: number = Date.
   return total;
 }
 
-/** Returns remaining ms for Pomodoro mode, or 0 for Stopwatch mode. */
+/** Returns remaining ms for countdown modes (Pomodoro & Target), or 0 for Stopwatch mode. */
 export function getRemainingPhaseMs(timer: ActiveTimerState, nowMs: number = Date.now()): number {
   if (timer.mode === 'stopwatch') return 0;
   if (timer.phase === 'focus') {

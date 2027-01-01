@@ -23,12 +23,19 @@ import {
   evaluateAchievements,
   evaluateDailyCompletionStatus,
   getActivityBadgeProgress,
+  getActivityMinutesForDate,
+  getActivityTargetMinutesForDate,
   getActivityProfileXpReward,
   getNamajDayCount,
   getTotalCompletedPrayers,
 } from '../services/metrics';
 import { getActivityCoinReward } from '../services/gardenEngine';
-import { FocusTimerCard } from '../components/planner/FocusTimerCard';
+import {
+  MIN_SAVABLE_FOCUS_SECONDS,
+  createIdleTimer,
+  getFocusedElapsedMs,
+  startTimer,
+} from '../services/timer';
 import { LivingDreamscapeHero } from '../components/home/LivingDreamscapeHero';
 import { BadgeEmblem, CollectibleBadgeCard, inferBadgeFamily } from '../components/ui/BadgeEmblem';
 import {
@@ -60,11 +67,10 @@ export function HomePage() {
     togglePrayer,
     addManualActivityLog,
     updateActiveTimer,
+    completeAndSaveFocusSession,
     updateSettings,
     pushToast,
   } = useUniverse();
-
-  const focusCenterRef = useRef<HTMLDivElement>(null);
 
   // Quick task creation state
   const [quickTaskTitle, setQuickTaskTitle] = useState('');
@@ -172,14 +178,43 @@ export function HomePage() {
   };
 
   const handleStartActivityFocus = (act: ActivityTarget) => {
-    updateActiveTimer((prev) => ({
-      ...prev,
-      activityId: act.id,
-      category: act.focusCategory ?? prev.category,
-      label: prev.label.trim() ? prev.label : act.name,
-    }));
-    pushToast(`Focus Center linked to ${act.name}.`, 'sage');
-    focusCenterRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    // No separate timer anywhere: the countdown lives inside the activity
+    // row in My Planner. Arm + start today's remaining target here, then
+    // take the user to the row so they can watch it count down.
+    const now = Date.now();
+    const remaining = Math.max(
+      0,
+      getActivityTargetMinutesForDate(act, todayKey) -
+        getActivityMinutesForDate(state, act.id, todayKey).totalMinutes
+    );
+    if (remaining <= 0) {
+      pushToast(`${act.name} target already complete today.`, 'sage');
+      return;
+    }
+    const prev = state.activeTimer ?? null;
+    if (
+      prev &&
+      prev.activityId !== act.id &&
+      getFocusedElapsedMs(prev, now) >= MIN_SAVABLE_FOCUS_SECONDS * 1000
+    ) {
+      completeAndSaveFocusSession();
+    }
+    updateActiveTimer(() =>
+      startTimer(
+        createIdleTimer({
+          mode: 'target',
+          phase: 'focus',
+          focusDurationMinutes: remaining,
+          breakDurationMinutes: 5,
+          category: act.focusCategory ?? 'Deep Work',
+          label: act.name,
+          activityId: act.id,
+        }),
+        now
+      )
+    );
+    pushToast(`Counting down inside ${act.name} — see it in My Planner.`, 'sage');
+    setRoute('planner');
   };
 
   const handleSaveManual = (e: React.FormEvent) => {
@@ -540,20 +575,8 @@ export function HomePage() {
           )}
         </div>
 
-        {/* Secondary Column: Focus Center, Achievement Showcase, Upcoming Events & Goals */}
+        {/* Secondary Column: Achievement Showcase, Upcoming Events & Goals */}
         <aside className="lg:col-span-5 space-y-9">
-          {/* E. Focus Center */}
-          {showWidget('focus') && (
-          <section ref={focusCenterRef}>
-            <SectionTitle
-              index="E. Focus Center"
-              title="Celestial Timer"
-              meta="Pomodoro & Stopwatch linked to activities"
-            />
-            <FocusTimerCard />
-          </section>
-          )}
-
           {/* F. Achievement Showcase */}
           {showWidget('achievements') && (
           <section className="space-y-4">
@@ -770,7 +793,6 @@ export function HomePage() {
             { id: 'planner', label: "Today's planner" },
             { id: 'commitments', label: 'Daily commitments (activity targets)' },
             { id: 'namaj', label: "Today's Namaj" },
-            { id: 'focus', label: 'Focus center timer' },
             { id: 'achievements', label: 'Achievement showcase' },
             { id: 'horizon', label: 'Upcoming events' },
           ].map((w) => {

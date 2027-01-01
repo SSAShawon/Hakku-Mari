@@ -1,19 +1,35 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArrowDown,
   ArrowUp,
+  Check,
   Clock,
   Edit3,
   Eye,
   EyeOff,
+  Pause,
   Play,
   Plus,
   Trash2,
 } from 'lucide-react';
 import { useUniverse } from '../../hooks/useUniverse';
-import { calculateDailyActivityProgress } from '../../services/metrics';
-import { FOCUS_CATEGORIES } from '../../services/timer';
+import {
+  calculateDailyActivityProgress,
+  getActivityMinutesForDate,
+  getActivityTargetMinutesForDate,
+} from '../../services/metrics';
+import { getLocalDateKey } from '../../services/calculations';
+import {
+  FOCUS_CATEGORIES,
+  MIN_SAVABLE_FOCUS_SECONDS,
+  createIdleTimer,
+  formatTimerClock,
+  getFocusedElapsedMs,
+  getRemainingPhaseMs,
+  pauseTimer,
+  startTimer,
+} from '../../services/timer';
 import type { ActivityTarget, ActivityTone } from '../../types/universe';
 import {
   EmptyState,
@@ -42,6 +58,7 @@ export function ActivityTargetsPanel({ selectedDate }: { selectedDate: string })
     addManualActivityLog,
     deleteManualActivityLog,
     updateActiveTimer,
+    completeAndSaveFocusSession,
     pushToast,
   } = useUniverse();
 
@@ -87,6 +104,88 @@ export function ActivityTargetsPanel({ selectedDate }: { selectedDate: string })
     () => new Map(allOrdered.map((a) => [a.id, a])),
     [allOrdered]
   );
+
+  // --- In-row daily countdown timers -------------------------------------
+  // There is NO separate standalone timer: the countdown lives inside each
+  // activity row and always reflects today's remaining target time
+  // (today's target minus today's done). Because every "today" value derives
+  // from todayKey, the limit naturally resets at midnight (12:00am).
+  const activeTimer = state.activeTimer ?? null;
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const targetAutoSavedRef = useRef<string | null>(null);
+
+  const todayRemainingFor = (act: ActivityTarget) =>
+    Math.max(
+      0,
+      getActivityTargetMinutesForDate(act, todayKey) -
+        getActivityMinutesForDate(state, act.id, todayKey).totalMinutes
+    );
+
+  // Tick for the live countdown while a row countdown is running.
+  useEffect(() => {
+    if (activeTimer?.status !== 'running') return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 250);
+    return () => window.clearInterval(id);
+  }, [activeTimer?.status]);
+
+  const linkedTimerActivity = activeTimer?.activityId
+    ? activityById.get(activeTimer.activityId)
+    : undefined;
+  const linkedRemaining = linkedTimerActivity ? todayRemainingFor(linkedTimerActivity) : null;
+
+  // While idle, keep the armed countdown equal to today's remaining target
+  // (updates after manual logs, saves from other devices, and at midnight).
+  useEffect(() => {
+    if (!activeTimer || activeTimer.mode !== 'target' || activeTimer.status !== 'idle') return;
+    if (!linkedTimerActivity) return;
+    const desired = Math.max(1, linkedRemaining ?? 0);
+    if (activeTimer.focusDurationMinutes === desired) return;
+    updateActiveTimer((prev) =>
+      prev.mode === 'target' &&
+      prev.status === 'idle' &&
+      prev.activityId === linkedTimerActivity.id &&
+      prev.focusDurationMinutes !== desired
+        ? { ...prev, focusDurationMinutes: desired }
+        : prev
+    );
+  }, [activeTimer, linkedTimerActivity, linkedRemaining, updateActiveTimer]);
+
+  // Midnight reset: a countdown started yesterday is stale — re-arm a fresh
+  // one for today's remaining target (same activity).
+  useEffect(() => {
+    if (!activeTimer || activeTimer.mode !== 'target') return;
+    if (!activeTimer.sessionStartedAtMs) return;
+    if (getLocalDateKey(new Date(activeTimer.sessionStartedAtMs)) === todayKey) return;
+    if (!linkedTimerActivity) return;
+    updateActiveTimer(() =>
+      createIdleTimer({
+        mode: 'target',
+        phase: 'focus',
+        focusDurationMinutes: Math.max(1, todayRemainingFor(linkedTimerActivity)),
+        breakDurationMinutes: activeTimer.breakDurationMinutes,
+        category: linkedTimerActivity.focusCategory ?? activeTimer.category,
+        label: linkedTimerActivity.name,
+        activityId: linkedTimerActivity.id,
+      })
+    );
+  }, [todayKey, activeTimer, linkedTimerActivity, updateActiveTimer]);
+
+  // When a row countdown reaches zero, save it right away (awards XP).
+  useEffect(() => {
+    if (
+      !activeTimer ||
+      activeTimer.mode !== 'target' ||
+      activeTimer.status !== 'running' ||
+      activeTimer.phase !== 'focus'
+    ) {
+      return;
+    }
+    if (getRemainingPhaseMs(activeTimer, nowMs) > 0) return;
+    if (targetAutoSavedRef.current === activeTimer.id) return;
+    targetAutoSavedRef.current = activeTimer.id;
+    completeAndSaveFocusSession();
+  }, [activeTimer, nowMs, completeAndSaveFocusSession]);
 
   const openCreate = () => {
     setEditing(null);
@@ -162,14 +261,48 @@ export function ActivityTargetsPanel({ selectedDate }: { selectedDate: string })
     reorderActivityTargets(next);
   };
 
-  const selectForTimer = (act: ActivityTarget) => {
-    updateActiveTimer((prev) => ({
-      ...prev,
-      activityId: act.id,
-      category: act.focusCategory ?? prev.category,
-      label: prev.label.trim() ? prev.label : act.name,
-    }));
-    pushToast(`Timer linked to ${act.name}.`, 'sage');
+  const startActivityTimer = (act: ActivityTarget) => {
+    const now = Date.now();
+    const remaining = todayRemainingFor(act);
+    if (remaining <= 0) {
+      pushToast(`${act.name} target already complete today.`, 'sage');
+      return;
+    }
+    const prev = state.activeTimer ?? null;
+    if (
+      prev &&
+      prev.activityId === act.id &&
+      prev.mode === 'target' &&
+      prev.status !== 'running'
+    ) {
+      updateActiveTimer((cur) => startTimer(cur, now));
+      return;
+    }
+    // Switching activities banks the previous activity's elapsed session
+    // first (when savable), so minutes are never counted into the wrong row.
+    if (prev && !(prev.activityId === act.id && prev.mode === 'target')) {
+      if (getFocusedElapsedMs(prev, now) >= MIN_SAVABLE_FOCUS_SECONDS * 1000) {
+        completeAndSaveFocusSession();
+      }
+    }
+    updateActiveTimer(() =>
+      startTimer(
+        createIdleTimer({
+          mode: 'target',
+          phase: 'focus',
+          focusDurationMinutes: remaining,
+          breakDurationMinutes: 5,
+          category: act.focusCategory ?? 'Deep Work',
+          label: act.name,
+          activityId: act.id,
+        }),
+        now
+      )
+    );
+  };
+
+  const pauseActivityTimer = () => {
+    updateActiveTimer((prev) => pauseTimer(prev, Date.now()));
   };
 
   const totalTimer = rows
@@ -223,6 +356,20 @@ export function ActivityTargetsPanel({ selectedDate }: { selectedDate: string })
             const act = row.activity;
             const globalIdx = allOrdered.findIndex((a) => a.id === act.id);
             const inactive = !act.enabled || act.archived;
+            const isTodayView = selectedDate === todayKey;
+            const remainingToday = Math.max(0, row.targetMinutes - row.totalMinutes);
+            const rowTimer =
+              isTodayView &&
+              activeTimer?.activityId === act.id &&
+              activeTimer?.mode === 'target'
+                ? activeTimer
+                : null;
+            const rowRemainingMs =
+              rowTimer && rowTimer.status !== 'idle'
+                ? getRemainingPhaseMs(rowTimer, nowMs)
+                : remainingToday * 60_000;
+            const timerRunning = rowTimer?.status === 'running';
+            const timerPaused = rowTimer?.status === 'paused';
             return (
               <SurfaceCard
                 key={act.id}
@@ -257,19 +404,74 @@ export function ActivityTargetsPanel({ selectedDate }: { selectedDate: string })
                         Manual: {row.manualMinutes}m
                       </span>
                     </div>
+                    {isTodayView && !inactive && (
+                      <div className="mt-1.5 flex items-baseline gap-2">
+                        <span
+                          data-testid={`activity-countdown-${act.id}`}
+                          className={`font-mono text-base tabular-nums ${
+                            timerRunning
+                              ? 'font-semibold text-midnight dark:text-[#F0EDF6]'
+                              : 'text-mist-muted dark:text-[#9893B0]'
+                          }`}
+                        >
+                          {formatTimerClock(rowRemainingMs)}
+                        </span>
+                        <span className="font-mono text-[9.5px] uppercase tracking-[0.08em] text-mist-muted dark:text-[#9893B0]">
+                          {timerRunning
+                            ? 'Counting down'
+                            : timerPaused
+                            ? 'Paused'
+                            : remainingToday <= 0
+                            ? 'Target complete'
+                            : 'left today'}
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1 shrink-0">
-                    {!inactive && (
+                    {!inactive && isTodayView && remainingToday > 0 && !timerRunning && (
                       <button
                         type="button"
-                        onClick={() => selectForTimer(act)}
-                        title={`Select ${act.name} in Focus Timer`}
+                        onClick={() => startActivityTimer(act)}
+                        title={
+                          timerPaused
+                            ? `Resume ${act.name} countdown`
+                            : `Start ${act.name} countdown — today's remaining target`
+                        }
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-moonlit-deep/35 text-[11px] font-medium text-midnight hover:bg-moonlit/15 dark:border-[#9DBCD0]/40 dark:text-[#F0EDF6] cursor-pointer"
                       >
-                        <Play className="w-3 h-3" />
-                        Focus
+                        <Play className="w-3.5 h-3.5" />
+                        {timerPaused ? 'Resume' : 'Start'}
                       </button>
+                    )}
+                    {!inactive && isTodayView && timerRunning && (
+                      <button
+                        type="button"
+                        onClick={pauseActivityTimer}
+                        title={`Pause ${act.name} countdown`}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-moonlit-deep/35 text-[11px] font-medium text-midnight hover:bg-moonlit/15 dark:border-[#9DBCD0]/40 dark:text-[#F0EDF6] cursor-pointer"
+                      >
+                        <Pause className="w-3.5 h-3.5" />
+                        Pause
+                      </button>
+                    )}
+                    {!inactive && isTodayView && timerPaused && (
+                      <button
+                        type="button"
+                        onClick={() => completeAndSaveFocusSession()}
+                        title={`Save ${act.name} session now (XP for the minutes done)`}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-celestial-mint-deep/45 text-[11px] font-medium text-midnight hover:bg-celestial-mint/15 dark:border-[#A8C7B7]/45 dark:text-[#F0EDF6] cursor-pointer"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        Save
+                      </button>
+                    )}
+                    {!inactive && isTodayView && remainingToday <= 0 && !timerRunning && (
+                      <span className="inline-flex items-center gap-1 px-2 py-1.5 text-[11px] font-medium text-celestial-mint-deep dark:text-[#A8C7B7]">
+                        <Check className="w-3.5 h-3.5" />
+                        Done
+                      </span>
                     )}
                     {!inactive && (act.supportsManualLog || row.manualMinutes > 0) && (
                       <button

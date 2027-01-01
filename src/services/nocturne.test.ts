@@ -35,7 +35,13 @@ import {
   isHabitScheduledOn,
   reconcileAchievements,
 } from './metrics';
-import { CURRENT_STATE_VERSION, migrateAndSanitizeState, validateImportJson } from './schema';
+import {
+  CURRENT_STATE_VERSION,
+  migrateAndSanitizeState,
+  sanitizeActiveTimer,
+  validateImportJson,
+} from './schema';
+import { applyWorkspaceCommand, createCommandContext } from './workspaceCommands';
 import { getDailyHabitStats, getLocalDateKey, getOffsetDateKey } from './calculations';
 import type { Goal, Habit, TaskItem } from '../types/universe';
 
@@ -86,6 +92,90 @@ test('timer Pomodoro remaining ms and minimum 5s save threshold', () => {
   assert.ok(s);
   assert.equal(s.focusedSeconds, 5);
   assert.equal(s.dedupKey, `timer-${timer.id}`);
+});
+
+test('timer Target mode counts down and freezes while paused', () => {
+  const t0 = 1_700_000_000_000;
+  let timer = createIdleTimer({
+    mode: 'target',
+    focusDurationMinutes: 90,
+    activityId: 'act-programming',
+  });
+  timer = startTimer(timer, t0);
+  // 1 minute in: 89 minutes remain on the target countdown
+  assert.equal(getRemainingPhaseMs(timer, t0 + 60_000), 89 * 60_000);
+
+  // Pause after 2 minutes — remaining time must not move while paused
+  timer = pauseTimer(timer, t0 + 120_000);
+  assert.equal(getRemainingPhaseMs(timer, t0 + 600_000), 88 * 60_000);
+
+  // Switching modes preserves the linked activity
+  const switched = setTimerMode(timer, 'target');
+  assert.equal(switched.mode, 'target');
+  assert.equal(switched.activityId, 'act-programming');
+  assert.equal(switched.status, 'idle');
+});
+
+test('focus/complete-timer in Target mode saves, awards XP and re-arms an idle Target timer', () => {
+  const t0 = 1_700_000_000_000;
+  let timer = createIdleTimer({
+    mode: 'target',
+    focusDurationMinutes: 30,
+    activityId: 'act-programming',
+    category: 'Deep Work',
+    label: 'Programming target',
+  });
+  timer = startTimer(timer, t0);
+  timer = pauseTimer(timer, t0 + 30 * 60_000);
+
+  const base = createCleanUniverseState(new Date(t0).toISOString());
+  const state = { ...base, activeTimer: timer };
+  const ctx = createCommandContext('req-target-complete', {
+    todayKey: '2027-01-01',
+    nowMs: t0 + 30 * 60_000,
+  });
+  const outcome = applyWorkspaceCommand(
+    state,
+    { type: 'focus/complete-timer', payload: {} },
+    ctx
+  );
+
+  assert.equal(outcome.changed, true);
+  const result = outcome.result as {
+    session: { focusedSeconds: number; activityId?: string; mode: string } | null;
+  };
+  assert.ok(result.session);
+  assert.equal(result.session.focusedSeconds, 1800);
+  assert.equal(result.session.activityId, 'act-programming');
+  assert.equal(result.session.mode, 'target');
+  assert.equal(outcome.state.focusSessions.length, 1);
+  // 30 focused minutes -> 30 XP (within the 10..60 award band)
+  assert.equal(outcome.state.forest.xp, 30);
+  assert.ok(
+    outcome.toasts.some(
+      (toast) => toast.message.includes('Target complete') && toast.message.includes('+30 XP')
+    )
+  );
+  // Timer re-arms for the same activity instead of clearing to null
+  assert.equal(outcome.state.activeTimer?.mode, 'target');
+  assert.equal(outcome.state.activeTimer?.status, 'idle');
+  assert.equal(outcome.state.activeTimer?.activityId, 'act-programming');
+});
+
+test('sanitizeActiveTimer preserves Target mode and long target durations', () => {
+  const sanitized = sanitizeActiveTimer(
+    createIdleTimer({ mode: 'target', focusDurationMinutes: 600, activityId: 'act-x' })
+  );
+  assert.ok(sanitized);
+  assert.equal(sanitized.mode, 'target');
+  assert.equal(sanitized.focusDurationMinutes, 600);
+
+  // Pomodoro durations stay capped at 180 as before
+  const pomodoro = sanitizeActiveTimer(
+    createIdleTimer({ mode: 'pomodoro', focusDurationMinutes: 600 })
+  );
+  assert.equal(pomodoro?.mode, 'pomodoro');
+  assert.equal(pomodoro?.focusDurationMinutes, 180);
 });
 
 // ---------------------------------------------------------------------------

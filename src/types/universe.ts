@@ -346,7 +346,7 @@ export interface MemoryItem {
 
 // --- Focus Timer (NOCTURNE-inspired) ---
 
-export type FocusTimerMode = 'pomodoro' | 'stopwatch';
+export type FocusTimerMode = 'pomodoro' | 'stopwatch' | 'target';
 export type FocusTimerPhase = 'focus' | 'break';
 export type FocusTimerStatus = 'idle' | 'running' | 'paused';
 

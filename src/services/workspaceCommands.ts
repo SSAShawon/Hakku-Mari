@@ -1040,12 +1040,27 @@ export function applyWorkspaceCommand(
               : t
           )
         : original.tasks;
+      // In Target mode, re-arm a fresh idle Target timer for the same
+      // activity instead of clearing the timer (Pomodoro/Stopwatch keep the
+      // historical activeTimer: null behaviour).
+      const nextTimer =
+        prevTimer.mode === 'target'
+          ? createIdleTimer({
+              id: `tm-${ctx.requestId}`,
+              mode: 'target',
+              focusDurationMinutes: prevTimer.focusDurationMinutes,
+              breakDurationMinutes: prevTimer.breakDurationMinutes,
+              category: prevTimer.category,
+              activityId: prevTimer.activityId,
+              linkedTaskId: prevTimer.linkedTaskId,
+            })
+          : null;
       let next: UniverseState = {
         ...original,
         tasks: nextTasks,
         focusSessions: [session, ...original.focusSessions],
         focusSessionsCompleted: original.focusSessionsCompleted + 1,
-        activeTimer: null,
+        activeTimer: nextTimer,
       };
       next = addForestReward(
         next,
@@ -1060,7 +1075,15 @@ export function applyWorkspaceCommand(
         state: next,
         changed: true,
         result: { session },
-        toasts: [{ message: `Focus session saved (${mins} min).`, tone: 'sage' }],
+        toasts: [
+          {
+            message:
+              prevTimer.mode === 'target'
+                ? `Target complete! Focus session saved (${mins} min, +${xpAward} XP).`
+                : `Focus session saved (${mins} min).`,
+            tone: 'sage',
+          },
+        ],
       };
       break;
     }

@@ -209,7 +209,7 @@ function sanitizeFocusSessions(raw: unknown): { sessions: FocusSession[]; remove
       date: item.date,
       startedAt: typeof item.startedAt === 'string' ? item.startedAt : new Date().toISOString(),
       endedAt: typeof item.endedAt === 'string' ? item.endedAt : new Date().toISOString(),
-      mode: item.mode === 'stopwatch' ? 'stopwatch' : 'pomodoro',
+      mode: item.mode === 'stopwatch' ? 'stopwatch' : item.mode === 'target' ? 'target' : 'pomodoro',
       category: typeof item.category === 'string' && item.category.trim() ? item.category.trim() : 'Deep Work',
       label: typeof item.label === 'string' && item.label.trim() ? item.label.trim() : 'Focus session',
       focusedSeconds,
@@ -390,12 +390,19 @@ function sanitizeJournalEntries(raw: unknown): { entries: JournalEntry[]; remove
 export function sanitizeActiveTimer(raw: unknown): ActiveTimerState | null {
   if (!isObject(raw)) return null;
   if (typeof raw.id !== 'string' || !raw.id) return null;
+  const mode =
+    raw.mode === 'stopwatch' ? 'stopwatch' : raw.mode === 'target' ? 'target' : 'pomodoro';
   return {
     id: raw.id,
-    mode: raw.mode === 'stopwatch' ? 'stopwatch' : 'pomodoro',
+    mode,
     phase: raw.phase === 'break' ? 'break' : 'focus',
     status: raw.status === 'running' || raw.status === 'paused' ? raw.status : 'idle',
-    focusDurationMinutes: Math.max(1, Math.min(180, safeFinite(raw.focusDurationMinutes, 25))),
+    // Target countdowns can span a full day's remaining target (>180m);
+    // Pomodoro presets stay capped at 180m as before.
+    focusDurationMinutes: Math.max(
+      1,
+      Math.min(mode === 'target' ? 1440 : 180, safeFinite(raw.focusDurationMinutes, 25))
+    ),
     breakDurationMinutes: Math.max(1, Math.min(60, safeFinite(raw.breakDurationMinutes, 5))),
     category: typeof raw.category === 'string' && raw.category.trim() ? raw.category : 'Deep Work',
     label: typeof raw.label === 'string' ? raw.label : '',
