@@ -94,8 +94,6 @@ export function PlannerPage() {
     return { done, total: tasksForSelected.length, plannedMin, actualTaskMin, focusSeconds };
   }, [tasksForSelected, state.focusSessions, selectedDate]);
 
-  const goalsById = useMemo(() => new Map(state.goals.map((g) => [g.id, g])), [state.goals]);
-
   const openCreate = (targetDate: string = selectedDate) => {
     setEditing(null);
     setTitle('');
@@ -244,7 +242,6 @@ export function PlannerPage() {
                 ) : (
                   <ul className="divide-y divide-midnight/10 dark:divide-[#F0EDF6]/10 border-b border-midnight/12 dark:border-[#F0EDF6]/12">
                     {tasksForSelected.map((task) => {
-                      const linkedGoal = task.goalId ? goalsById.get(task.goalId) : undefined;
                       const overdue = Boolean(task.deadline && !task.completed && task.deadline < todayKey);
                       return (
                         <li key={task.id} className="py-4 flex items-start gap-4">
@@ -273,14 +270,11 @@ export function PlannerPage() {
                               {' · '}{task.category} · {task.priority}
                               {task.recurring !== 'none' ? ` · ${task.recurring}` : ''}
                             </p>
-                            {(linkedGoal || task.deadline) && (
+                            {task.deadline && (
                               <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10px] text-lavender-deep dark:text-[#9DBCD0] tabular-nums">
-                                {linkedGoal && <span>Goal: {linkedGoal.title}</span>}
-                                {task.deadline && (
-                                  <span className={overdue ? 'text-rose-deep dark:text-[#D8A9BD]' : ''}>
-                                    {overdue ? 'Overdue · ' : 'Due '}{task.deadline}
-                                  </span>
-                                )}
+                                <span className={overdue ? 'text-rose-deep dark:text-[#D8A9BD]' : ''}>
+                                  {overdue ? 'Overdue · ' : 'Due '}{task.deadline}
+                                </span>
                               </p>
                             )}
                           </div>
@@ -616,21 +610,6 @@ export function PlannerPage() {
                 <option value="monthly">Monthly</option>
               </select>
             </div>
-          </div>
-          <div>
-            <label className="block specimen-label text-ink-muted dark:text-[#C3BFD4] mb-1">Link to goal (optional)</label>
-            <select
-              value={goalId}
-              onChange={(e) => setGoalId(e.target.value)}
-              className="w-full rounded-lg px-2 py-2 text-xs bg-cloud-canvas border border-midnight/15 dark:bg-[#17162A] dark:border-[#F0EDF6]/15 dark:text-[#F0EDF6]"
-            >
-              <option value="">No linked goal</option>
-              {state.goals
-                .filter((g) => g.status !== 'archived')
-                .map((g) => (
-                  <option key={g.id} value={g.id}>{g.title}</option>
-                ))}
-            </select>
           </div>
           <div className="flex justify-end gap-3 pt-3 border-t border-midnight/10 dark:border-[#F0EDF6]/10">
             <button
