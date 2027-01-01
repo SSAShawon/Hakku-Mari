@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import {
   Award,
   Bell,
+  BookOpen,
   Calendar,
   CalendarCheck,
   ChevronLeft,
@@ -50,6 +51,7 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
     items: [
       { id: 'health', label: 'My Health', icon: HeartPulse },
       { id: 'journal', label: 'My Journal', icon: NotebookPen },
+      { id: 'diary', label: 'My Diary', icon: BookOpen },
       { id: 'peace', label: 'My Peace', icon: Wind },
     ],
   },
@@ -161,7 +163,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     }
     for (const j of state.journalEntries) {
       if (j.title.toLowerCase().includes(q) || j.body.toLowerCase().includes(q)) {
-        results.push({ label: j.title, meta: `Diary · ${j.date}`, route: 'journal' });
+        results.push({ label: j.title, meta: `Diary · ${j.date}`, route: 'diary' });
       }
     }
     for (const m of state.memories) {

@@ -1352,6 +1352,17 @@ export function applyWorkspaceCommand(
           handler = unchanged(original, { ok: false });
           break;
         }
+        if (
+          entry.date &&
+          original.journalEntries.some((j) => j.id !== entry.id && j.date === entry.date)
+        ) {
+          return reject(
+            original,
+            'INVALID_INPUT',
+            'A note already exists for this day — only one note per day.',
+            400
+          );
+        }
         handler = {
           state: {
             ...original,
@@ -1367,6 +1378,23 @@ export function applyWorkspaceCommand(
       }
       const dateError = validateRewardDate(entry.date, ctx);
       if (dateError) return reject(original, dateError.code, dateError.message, dateError.status);
+      const sameDay = original.journalEntries.find((j) => j.date === entry.date);
+      if (sameDay) {
+        handler = {
+          state: {
+            ...original,
+            journalEntries: original.journalEntries.map((j) =>
+              j.id === sameDay.id
+                ? { ...j, ...entry, id: sameDay.id, createdAt: sameDay.createdAt }
+                : j
+            ),
+          },
+          changed: true,
+          result: { ok: true, id: sameDay.id, awarded: false },
+          toasts: [{ message: 'Entry updated.', tone: 'sage' }],
+        };
+        break;
+      }
       const created: JournalEntry = {
         ...entry,
         id: `j-${ctx.requestId}`,

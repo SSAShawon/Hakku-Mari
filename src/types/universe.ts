@@ -4,6 +4,7 @@ export type RouteId =
   | 'planner'
   | 'health'
   | 'journal'
+  | 'diary'
   | 'peace'
   | 'memories'
   | 'badges'
