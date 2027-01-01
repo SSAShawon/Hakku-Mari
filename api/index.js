@@ -4718,6 +4718,14 @@ function applyWorkspaceCommand(original, command, ctx) {
           handler2 = unchanged(original, { ok: false });
           break;
         }
+        if (entry.date && original.journalEntries.some((j) => j.id !== entry.id && j.date === entry.date)) {
+          return reject(
+            original,
+            "INVALID_INPUT",
+            "A note already exists for this day \u2014 only one note per day.",
+            400
+          );
+        }
         handler2 = {
           state: {
             ...original,
@@ -4733,6 +4741,21 @@ function applyWorkspaceCommand(original, command, ctx) {
       }
       const dateError = validateRewardDate(entry.date, ctx);
       if (dateError) return reject(original, dateError.code, dateError.message, dateError.status);
+      const sameDay = original.journalEntries.find((j) => j.date === entry.date);
+      if (sameDay) {
+        handler2 = {
+          state: {
+            ...original,
+            journalEntries: original.journalEntries.map(
+              (j) => j.id === sameDay.id ? { ...j, ...entry, id: sameDay.id, createdAt: sameDay.createdAt } : j
+            )
+          },
+          changed: true,
+          result: { ok: true, id: sameDay.id, awarded: false },
+          toasts: [{ message: "Entry updated.", tone: "sage" }]
+        };
+        break;
+      }
       const created = {
         ...entry,
         id: `j-${ctx.requestId}`,
@@ -6378,6 +6401,20 @@ async function getWorkspaceSnapshot(ownerId, nowMs = Date.now()) {
   const doc = await ensureWorkspace(ownerId, nowMs);
   return toSnapshot(doc, getLocalDateKey(new Date(nowMs)));
 }
+async function getWorkspaceRevision(ownerId, nowMs = Date.now()) {
+  const existing = await WorkspaceModel.findOne({ ownerId }).select("revision updatedAt").lean();
+  if (existing) {
+    return {
+      revision: existing.revision,
+      updatedAt: existing.updatedAt instanceof Date ? existing.updatedAt.toISOString() : new Date(existing.updatedAt).toISOString()
+    };
+  }
+  const created = await ensureWorkspace(ownerId, nowMs);
+  return {
+    revision: created.revision,
+    updatedAt: created.updatedAt instanceof Date ? created.updatedAt.toISOString() : new Date(created.updatedAt).toISOString()
+  };
+}
 function assertCommandShape(command) {
   if (!WORKSPACE_COMMAND_TYPES.includes(command.type)) return null;
   const payload = command.payload === void 0 ? {} : command.payload;
@@ -6817,6 +6854,11 @@ function createWorkspaceRouter(config) {
     const snapshot = await getWorkspaceSnapshot(ownerId);
     res.json(snapshot);
   });
+  router.get("/revision", async (req, res) => {
+    const ownerId = req.auth.owner.id;
+    const revision = await getWorkspaceRevision(ownerId);
+    res.set("Cache-Control", "no-store").json(revision);
+  });
   router.post("/commands", requireCsrf, async (req, res) => {
     const parsed = commandBodySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -6909,12 +6951,25 @@ function createApp(config) {
   app.use(cookieParser());
   app.use(express.json({ limit: "2mb" }));
   app.use(
+    "/api/workspace/revision",
+    rateLimit2({
+      windowMs: config.apiRateLimitWindowMs,
+      limit: Math.max(config.apiRateLimitMax * 6, 3e3),
+      standardHeaders: "draft-8",
+      legacyHeaders: false,
+      handler: (_req, res) => {
+        res.status(429).json({ error: "Too many requests. Please try again later." });
+      }
+    })
+  );
+  app.use(
     "/api",
     rateLimit2({
       windowMs: config.apiRateLimitWindowMs,
       limit: config.apiRateLimitMax,
       standardHeaders: "draft-8",
       legacyHeaders: false,
+      skip: (req) => req.originalUrl.split("?")[0] === "/api/workspace/revision",
       handler: (_req, res) => {
         res.status(429).json({ error: "Too many requests. Please try again later." });
       }

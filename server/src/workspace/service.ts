@@ -141,6 +141,43 @@ export async function getWorkspaceSnapshot(
   return toSnapshot(doc, getLocalDateKey(new Date(nowMs)));
 }
 
+export interface WorkspaceRevision {
+  revision: number;
+  updatedAt: string;
+}
+
+/**
+ * Lightweight revision probe for fast cross-device polling. Returns only the
+ * revision counter (and updatedAt) without loading the full workspace state,
+ * so clients can poll every few seconds and fetch the full snapshot only
+ * when another device has actually saved something newer.
+ */
+export async function getWorkspaceRevision(
+  ownerId: string,
+  nowMs: number = Date.now()
+): Promise<WorkspaceRevision> {
+  const existing = (await WorkspaceModel.findOne({ ownerId })
+    .select('revision updatedAt')
+    .lean()) as unknown as { revision: number; updatedAt: Date | string } | null;
+  if (existing) {
+    return {
+      revision: existing.revision,
+      updatedAt:
+        existing.updatedAt instanceof Date
+          ? existing.updatedAt.toISOString()
+          : new Date(existing.updatedAt).toISOString(),
+    };
+  }
+  const created = await ensureWorkspace(ownerId, nowMs);
+  return {
+    revision: created.revision,
+    updatedAt:
+      created.updatedAt instanceof Date
+        ? created.updatedAt.toISOString()
+        : new Date(created.updatedAt).toISOString(),
+  };
+}
+
 function assertCommandShape(command: { type: string; payload?: unknown }): WorkspaceCommand | null {
   if (!(WORKSPACE_COMMAND_TYPES as readonly string[]).includes(command.type)) return null;
   const payload = command.payload === undefined ? {} : command.payload;

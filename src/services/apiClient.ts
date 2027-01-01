@@ -217,6 +217,16 @@ export function fetchWorkspace(): Promise<WorkspaceResponse> {
   return apiRequest<WorkspaceResponse>('/api/workspace');
 }
 
+export interface WorkspaceRevisionResponse {
+  revision: number;
+  updatedAt: string;
+}
+
+/** Lightweight probe: current server revision without the full state. */
+export function fetchWorkspaceRevision(): Promise<WorkspaceRevisionResponse> {
+  return apiRequest<WorkspaceRevisionResponse>('/api/workspace/revision');
+}
+
 export interface CommandApiInput {
   requestId: string;
   expectedRevision: number;
